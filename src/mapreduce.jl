@@ -622,6 +622,8 @@ end
 # The loop bounds, strides and offsets are all taken from `arrays`, which have to share the
 # same size; `blocks` holds the block size for each dimension, or is `nothing` to loop over
 # the full dimensions without blocking.
+# The unblocked kernel is only called on the small-input path of `_mapreduce_order!` and is
+# inlined there, which saves a few nanoseconds per call; the blocked kernel is not inlined.
 @generated function _mapreduce_kernel!(
         (f), (op), (initop), blocks::Union{Nothing, Dims},
         arrays::Tuple{StridedView, Vararg{StridedView}}
@@ -629,11 +631,17 @@ end
     N = ndims(fieldtype(arrays, 1))
     M = fieldcount(arrays)
     blocked = blocks !== Nothing
-    op === Nothing || return _mapreduce_kernel_expr(f, op, initop, N, M; blocked)
+    inlinemeta = blocked ? nothing : Expr(:meta, :inline)
+    if op !== Nothing
+        return quote
+            $inlinemeta
+            $(_mapreduce_kernel_expr(f, op, initop, N, M; blocked))
+        end
+    end
     # select the unit-stride variant of the innermost loop once, instead of in every iteration
     unitcond = Expr(:call, :all, :(==(1)), Expr(:tuple, (:(stride(arrays[$j], 1)) for j in 1:M)...))
     return quote
-        $(blocked ? nothing : Expr(:meta, :inline))
+        $inlinemeta
         if $unitcond
             $(_mapreduce_kernel_expr(f, op, initop, N, M; unit = true, blocked))
         else
