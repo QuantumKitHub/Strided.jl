@@ -138,7 +138,7 @@ function Strided._mapreduce_order!(
 end
 
 # 0-dimensional case: a kernel launch is not worth it, use scalar indexing instead
-function _mapreduce_scalar!(@nospecialize(f), @nospecialize(op), @nospecialize(initop), arrays)
+function _mapreduce_scalar!(f, op, initop, arrays)
     out = arrays[1]
     iout = ParentIndex(Strided.offset(out) + 1)
     @allowscalar begin
