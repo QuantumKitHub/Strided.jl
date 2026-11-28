@@ -271,7 +271,7 @@ function _mapreduce_block!(f::F, op::OP, initop::I, arrays) where {F, OP, I}
     dims = size(arrays[1])
     allstrides = map(strides, arrays)
     costs = _computecosts(allstrides)
-    bytestrides = map((s, stride) -> s .* stride, sizeof.(eltype.(arrays)), allstrides)
+    bytestrides = map((array, stride) -> sizeof(eltype(array)) * stride, arrays, allstrides)
     memoryregion = totalmemoryregion(dims, bytestrides)
     # When the estimated footprint fits, the full dimensions are already optimal.
     blocks = if memoryregion <= BLOCKMEMORYSIZE
