@@ -517,3 +517,37 @@ end
         @test (StridedView(copy(A)) .+= R) ≈ A .+ R
     end
 end
+
+@testset "error messages" begin
+    function message(f)
+        try
+            f()
+        catch e
+            return e
+        end
+        return nothing
+    end
+    e = message(() -> copy!(StridedView(zeros(2, 3)), StridedView(zeros(3, 2))))
+    @test e isa DimensionMismatch
+    @test e.msg == "dimensions must match: destination has size (2, 3), source has size (3, 2)"
+    e = message(() -> map!(+, StridedView(zeros(2, 3)), StridedView(zeros(2, 3)), StridedView(zeros(2, 4))))
+    @test e.msg == "dimensions must match: destination has size (2, 3), source has size (2, 4)"
+    e = message(() -> Strided.promoteshape((2, 3), StridedView(zeros(4, 3))))
+    @test e isa DimensionMismatch
+    @test e.msg == "array of size (4, 3) can not be broadcast to destination of size (2, 3)"
+    # sizes are reported as given, also when `C` is computed through its transpose
+    for C in (StridedView(zeros(2, 3)), transpose(StridedView(zeros(3, 2))))
+        e = message(() -> mul!(C, StridedView(zeros(2, 4)), StridedView(zeros(5, 3))))
+        @test e isa DimensionMismatch
+        @test e.msg == "incompatible sizes for `mul!(C, A, B)`: C has size (2, 3), A has size (2, 4), B has size (5, 3)"
+    end
+    e = message(() -> mul!(StridedView(zeros(2, 3)), StridedView(zeros(2, 0)), StridedView(zeros(1, 3))))
+    @test e isa DimensionMismatch
+    e = message(() -> permutedims!(StridedView(zeros(2, 3)), StridedView(zeros(3, 2)), (1, 1)))
+    @test e isa ArgumentError
+    @test occursin("permutation of length 2: (1, 1)", e.msg)
+    @test message(() -> permutedims!(StridedView(zeros(2, 3)), StridedView(zeros(3, 2)), [2, 1])) === nothing
+    e = message(() -> mapreduce(identity, (x, y) -> x - y, StridedView(rand(3))))
+    @test e isa ArgumentError
+    @test startswith(e.msg, "cannot determine a neutral element for the reduction operation")
+end

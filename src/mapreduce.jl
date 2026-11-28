@@ -9,7 +9,7 @@ LinearAlgebra.transpose!(C::StridedView, A::StridedView) = copy!(C, transpose(A)
 function Base.permutedims!(
         dst::StridedView{<:Any, N}, src::StridedView{<:Any, N}, p
     ) where {N}
-    (length(p) == N && isperm(p)) || _throw_invalidperm(N, p)
+    _isperm(N, p) || _throw_invalidperm(N, p)
     newsize = ntuple(i -> @inbounds(size(src)[p[i]]), Val(N))
     newstrides = ntuple(i -> @inbounds(strides(src)[p[i]]), Val(N))
     return copy!(dst, unsafe_stridedview(src, newsize, newstrides))
@@ -67,10 +67,10 @@ function Base.map!(
     ) where {F, N}
     dims = size(b)
 
-    # Check dimesions
-    size(a1) == dims || _throw_dimensionmismatch()
+    # Check dimensions
+    size(a1) == dims || _throw_map_dimensionmismatch(dims, size(a1))
     for a in A
-        size(a) == dims || _throw_dimensionmismatch()
+        size(a) == dims || _throw_map_dimensionmismatch(dims, size(a))
     end
 
     any(isequal(0), dims) && return b # don't do anything
@@ -324,8 +324,7 @@ _init_reduction!(out, f, op::typeof(max), a) = fill!(out, a)
 _init_reduction!(out, f, op::typeof(&), a) = fill!(out, true)
 _init_reduction!(out, f, op::typeof(|), a) = fill!(out, false)
 function _init_reduction!(out, f, op, a)
-    return op(a, a) == a ? fill!(out, a) :
-        error("unknown reduction; incompatible with multithreading")
+    return op(a, a) == a ? fill!(out, a) : _throw_unknown_neutral_element(op)
 end
 
 # nthreads: number of threads spacing: extra addition to offset of array 1, to account for

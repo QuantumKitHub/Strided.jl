@@ -79,7 +79,7 @@ function promoteshape1(sz::Dims{N}, a::StridedView) where {N}
         elseif size(a, d) == 1
             0
         else
-            _throw_broadcast_dimensionmismatch()
+            _throw_broadcast_dimensionmismatch(sz, size(a))
         end
     end
 

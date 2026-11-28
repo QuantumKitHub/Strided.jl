@@ -54,13 +54,12 @@ function LinearAlgebra.mul!(
         A::StridedView{<:Any, 2}, B::StridedView{<:Any, 2},
         α::Number = true, β::Number = false
     ) where {T}
+    # check the sizes here, before `C`, `A` and `B` are possibly transposed below
+    (size(C, 1) == size(A, 1) && size(C, 2) == size(B, 2) && size(A, 2) == size(B, 1)) ||
+        _throw_mul_dimensionmismatch(size(C), size(A), size(B))
     # an empty product only scales `C`, which does not need BLAS; GPU BLAS libraries can not
     # handle the empty arrays anyway
-    if iszero(size(A, 2))
-        (size(C, 1) == size(A, 1) && size(C, 2) == size(B, 2) && iszero(size(B, 1))) ||
-            _throw_mul_dimensionmismatch(size(A), size(B), size(C))
-        return _scale!(C, β)
-    end
+    iszero(size(A, 2)) && return _scale!(C, β)
     if !(eltype(C) <: LinearAlgebra.BlasFloat && eltype(A) == eltype(B) == eltype(C))
         return __mul!(C, A, B, α, β)
     end
@@ -151,7 +150,8 @@ function blas_mul!(
         α::Number, β::Number
     ) where {T <: LinearAlgebra.BlasFloat}
     m, n = size(C)
-    m == size(A, 1) && n == size(B, 2) || _throw_dimensionmismatch()
+    (m == size(A, 1) && n == size(B, 2) && size(A, 2) == size(B, 1)) ||
+        _throw_mul_dimensionmismatch(size(C), size(A), size(B))
     nthreads = use_threaded_mul() ? get_num_threads() : 1
     A2, CA = getblasmatrix(A)
     B2, CB = getblasmatrix(B)
@@ -201,7 +201,7 @@ function __mul!(
         α::Number, β::Number
     )
     (size(C, 1) == size(A, 1) && size(C, 2) == size(B, 2) && size(A, 2) == size(B, 1)) ||
-        _throw_mul_dimensionmismatch(size(A), size(B), size(C))
+        _throw_mul_dimensionmismatch(size(C), size(A), size(B))
 
     m, n = size(C)
     k = size(A, 2)

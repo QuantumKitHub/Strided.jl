@@ -11,6 +11,8 @@ using TupleTools
 
 using StridedViews
 using StridedViews: offset, ParentIndex, unsafe_stridedview
+# permutation check and its error, shared with `permutedims(::StridedView, p)`
+using StridedViews: _isperm, _throw_invalidperm
 
 # re-export?
 export StridedView, @strided, sreshape, sview, isstrided
@@ -51,17 +53,23 @@ function __init__()
     return set_num_threads(Base.Threads.nthreads())
 end
 
-# Error paths are kept out of line, so that they (and building their messages) don't bloat
-# the inlined hot paths.
-@noinline _throw_dimensionmismatch() = throw(DimensionMismatch())
-@noinline function _throw_broadcast_dimensionmismatch()
-    throw(DimensionMismatch("array could not be broadcasted to match destination"))
+# Errors are thrown from `@noinline` functions, so that building the exception and its
+# message does not end up in the code of the (often inlined) callers. Messages start with a
+# lowercase letter, as in Base, and say which sizes did not match; messages with
+# interpolation are `LazyString`s, so that they are only built when they are shown.
+# The check and error for permutations are those of StridedViews.jl (`_isperm` and
+# `_throw_invalidperm`).
+@noinline function _throw_map_dimensionmismatch(dstsize::Dims, srcsize::Dims)
+    throw(DimensionMismatch(lazy"dimensions must match: destination has size $dstsize, source has size $srcsize"))
 end
-@noinline function _throw_mul_dimensionmismatch(szA::Dims, szB::Dims, szC::Dims)
-    throw(DimensionMismatch(lazy"A has size $szA, B has size $szB, C has size $szC"))
+@noinline function _throw_broadcast_dimensionmismatch(dstsize::Dims, srcsize::Dims)
+    throw(DimensionMismatch(lazy"array of size $srcsize can not be broadcast to destination of size $dstsize"))
 end
-@noinline function _throw_invalidperm(N::Int, p)
-    throw(ArgumentError(lazy"Invalid permutation of length $N: $p"))
+@noinline function _throw_mul_dimensionmismatch(szC::Dims, szA::Dims, szB::Dims)
+    throw(DimensionMismatch(lazy"incompatible sizes for `mul!(C, A, B)`: C has size $szC, A has size $szA, B has size $szB"))
+end
+@noinline function _throw_unknown_neutral_element(op)
+    throw(ArgumentError(lazy"cannot determine a neutral element for the reduction operation `$op`"))
 end
 
 include("linalg.jl")

@@ -90,7 +90,7 @@ function Strided._mapreduce(
         ET = Base.Broadcast.combine_eltypes(f, (A,))
         ET = Base.promote_op(op, ET, ET)
         (ET === Union{} || ET === Any) &&
-            error("cannot infer output element type for mapreduce; pass an explicit `init`")
+            throw(ArgumentError("cannot infer the output element type of `mapreduce`; pass an explicit `init`"))
         init = GPUArrays.neutral_element(op, ET)
     else
         ET = typeof(nt.init)
