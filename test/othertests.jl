@@ -518,6 +518,41 @@ end
     end
 end
 
+@testset "loop order of small inputs" begin
+    sf = Strided._smallestfirst
+    @test sf((4, 4), (1, 4))
+    @test sf((4, 4), (2, 8)) # no unit stride, but the smallest one comes first
+    @test !sf((4, 4), (4, 1))
+    @test sf((4, 1, 4), (2, 1, 8)) # size 1 dimensions are ignored
+    @test sf((4, 4), (2, 0)) # zero strides are ignored
+    @test !sf((4, 4), (0, 1)) # stride zero along the first dimension does not count
+    @test sf((4, 4), (-1, 4))
+    @test sf((4, 4), (2, 2)) # ties count as smallest first
+    step2(A) = A[ntuple(_ -> 1:2:size(A, 1), ndims(A))...]
+    for n in (2, 3, 5), p in ((1, 2, 3, 4), (3, 4, 1, 2), (4, 3, 2, 1), (2, 1, 4, 3))
+        A = randn(2n, 2n, 2n, 2n)
+        for sA in (step2(StridedView(A)), StridedView(A)[1:n, 1:n, 1:n, 1:n])
+            Ap = permutedims(Array(sA), p)
+            # destination in the given loop order, or permuted so that neither array is
+            for B in (step2(StridedView(zeros(2n, 2n, 2n, 2n))), permutedims(step2(StridedView(zeros(2n, 2n, 2n, 2n))), (4, 3, 2, 1)))
+                if size(B) == size(Ap)
+                    @test copy!(B, permutedims(sA, p)) == Ap
+                end
+            end
+            @test permutedims!(step2(StridedView(zeros(2n, 2n, 2n, 2n))), sA, p) == Ap
+            @test sum(sA) ≈ sum(Array(sA))
+            for dims in ((1,), (2,), (1, 3), (2, 4))
+                b = StridedView(zeros(ntuple(i -> i in dims ? 1 : n, 4)))
+                @test Base.mapreducedim!(identity, +, b, sA) ≈ sum(Array(sA); dims)
+            end
+        end
+    end
+    # both arrays transposed: no array has its smallest stride first
+    A = randn(16, 16)
+    C = transpose(StridedView(zeros(16, 16)))
+    @test copy!(C, transpose(StridedView(A))) == transpose(A)
+end
+
 @testset "error messages" begin
     function message(f)
         try

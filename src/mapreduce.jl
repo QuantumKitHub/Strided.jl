@@ -211,21 +211,21 @@ end
 # derived from the minimum (doubled) stride across arrays.
 _computecosts(strides) = map(a -> ifelse(iszero(a), 1, a << 1), map(min, strides...))
 
-# Inputs with at most this many elements skip the loop ordering and blocking, and run the
-# kernel in the given loop order (after fusing contiguous dimensions): at these sizes
+# Inputs with at most this many elements skip the blocking and the threading: at these sizes
 # everything is cache resident, and the fixed cost of planning outweighs what it saves.
 const MAXNAIVELENGTH = 1 << 12
 
-# The given loop order is only used if the destination is traversed in memory order: unit
-# stride along the first dimension and increasing strides along the remaining ones.
-# Zero strides (reduction dimensions) beyond the first dimension are ignored.
-@inline function _isnaturalorder(dims::Dims, dststrides::Dims)
-    (dims[1] > 1 && dststrides[1] == 1) || return false
-    s = 1
+# Whether the first dimension has the smallest nonzero stride in `strides`, i.e. whether a loop
+# order with the first dimension innermost traverses this array as densely as possible.
+# Dimensions of size 1 are ignored, since their strides do not matter, and so is an array with
+# stride zero along the first dimension (e.g. the output of a reduction over that dimension),
+# for which the order of the innermost loop does not matter.
+@inline function _smallestfirst(dims::Dims, strides::Dims)
+    s1 = abs(strides[1])
+    iszero(s1) && return false
     for i in 2:length(dims)
-        (dims[i] == 1 || iszero(dststrides[i])) && continue
-        dststrides[i] > s || return false
-        s = dststrides[i]
+        si = abs(strides[i])
+        (dims[i] > 1 && !iszero(si) && si < s1) && return false
     end
     return true
 end
@@ -234,7 +234,10 @@ end
 # reduction dimensions encoded as zero strides (see `promoteshape`).
 #   order → fuse → order (reshaping the views) → block → kernel
 # Fusing needs ordered entries, and the final order pass brings remaining size 1 dims to the end.
-# Small inputs in a reasonable loop order only get fused, see `MAXNAIVELENGTH`.
+# Small inputs (see `MAXNAIVELENGTH`) skip the blocking and run the unblocked kernel. They keep
+# the given loop order (after fusing contiguous dimensions) if, for at least one array, the
+# first dimension has the smallest stride; otherwise no array is traversed densely by the
+# innermost loop, and the dimensions are ordered first.
 @inline function _mapreduce_order!(
         f::F, op::OP, initop::I, arrays::Tuple{Vararg{StridedView}}
     ) where {F, OP, I}
@@ -244,10 +247,13 @@ end
     len == 1 && return _mapreduce_scalar!(f, op, initop, arrays)
     if len <= MAXNAIVELENGTH
         fdims, fstrides = _fusedims(dims, map(strides, arrays))
-        if _isnaturalorder(fdims, fstrides[1])
-            fused = map((a, s) -> unsafe_stridedview(a, fdims, s), arrays, fstrides)
-            return _mapreduce_kernel!(f, op, initop, nothing, fused)
+        fused = if any(s -> _smallestfirst(fdims, s), fstrides)
+            map((a, s) -> unsafe_stridedview(a, fdims, s), arrays, fstrides)
+        else
+            order_and_fuse_dims(arrays)
         end
+        # a single call site, so that the inlined kernel is not duplicated
+        return _mapreduce_kernel!(f, op, initop, nothing, fused)
     end
     return _mapreduce_block!(f, op, initop, order_and_fuse_dims(arrays))
 end
