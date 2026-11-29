@@ -606,7 +606,7 @@ function _mapreduce_kernel_expr(
                 while $(blockloopvars[i]) <= dims[$i]
                     $(blockdimvars[i]) = min(blocks[$i], dims[$i] - $(blockloopvars[i]) + 1)
                     $ex
-                    $(initvars[i]) &= $(stridevars[i, 1]) > 0
+                    $(initvars[i]) &= !iszero($(stridevars[i, 1]))
                     $(outerstepstrideex[i])
                     $(blockloopvars[i]) += blocks[$i]
                 end

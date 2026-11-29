@@ -553,6 +553,21 @@ end
     @test copy!(C, transpose(StridedView(A))) == transpose(A)
 end
 
+@testset "blocked kernel with initop and negative output strides" begin
+    # the planner does not split these dimensions for inputs of this size, so call the
+    # blocked kernel directly with small blocks; every block of the output must be
+    # initialized exactly once
+    A = rand(1:9, 8, 6)
+    for outview in (identity, v -> v[end:-1:1, :])
+        out = rand(1:9, 8, 1)
+        o = outview(StridedView(out))
+        expected = 3 .* Array(o) .+ sum(A; dims = 2)
+        arrays = Strided.promoteshape((8, 6), o, StridedView(A))
+        Strided._mapreduce_kernel!(identity, +, x -> 3x, (2, 2), arrays)
+        @test Array(o) == expected
+    end
+end
+
 @testset "error messages" begin
     function message(f)
         try
