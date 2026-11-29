@@ -57,7 +57,7 @@ function Base.map(
 end
 
 # Note that here and below we have to specialize on the `f` and `op` arguments.
-# This is because the @generated kernel always specializes, so if the callers don't
+# This is because the kernel always specializes, so if the callers don't
 # we end up with a dynamic dispatch that has to box these variables, causing allocations
 # and overhead
 
@@ -239,7 +239,7 @@ end
     return _mapreduce_block!(f, op, initop, order_and_fuse_dims(arrays))
 end
 
-# Single-element fast path: bypass @generated kernel
+# Single-element fast path: bypass the kernel
 function _mapreduce_scalar!(f::F, op::OP, initop::I, arrays) where {F, OP, I}
     out = arrays[1]
     iout = ParentIndex(offset(out) + 1)
@@ -354,295 +354,166 @@ end
     return (shifted, Base.tail(arrays)...)
 end
 
-function _mapreduce_kernel_expr(
-        f, op, initop, N::Int, M::Int; unit::Bool = false, blocked::Bool = true
-    )
-    @assert N > 0 "Cannot generate 0-dim kernel"
+# Kernel
+#--------
+# The kernel loops over all entries of `arrays`, which have to share the same size, with the
+# first dimension innermost, and computes `A1 = f(A2, ...)` or, if `op !== nothing`,
+# `A1 = op(A1, f(A2, ...))` for the corresponding entries. Loop bounds, strides and offsets are
+# taken from `arrays`; `blocks` holds the block size for each dimension, or is `nothing` to loop
+# over the full dimensions without blocking. If `initop !== nothing`, `A1 = initop(A1)` is
+# applied to every entry of `A1` before it is first reduced into.
+#
+# The nested loops are built by recursion over the dimensions: every level is an `@inline`
+# function that loops over the last remaining dimension and calls the next level with the
+# others, so that the compiler turns the recursion into nested loops. Throughout, `I` holds
+# the current linear (parent) index of every array, and `S` holds, for every dimension, the
+# strides of all arrays along that dimension.
 
-    # many variables
-    blockloopvars = Array{Symbol}(undef, N)
-    blockdimvars = Array{Symbol}(undef, N)
-    innerloopvars = Array{Symbol}(undef, N)
-    initblockdimvars = Array{Symbol}(undef, N)
-    initvars = Array{Symbol}(undef, N + 1)
-    for i in 1:N
-        blockloopvars[i] = Symbol(:J, i)
-        blockdimvars[i] = Symbol(:d, i)
-        innerloopvars[i] = Symbol(:j, i)
-        initblockdimvars[i] = Symbol(:d′, i)
-        initvars[i] = Symbol(:init, i)
-    end
-    initvars[N + 1] = Symbol(:init, N + 1)
-
-    Ivars = Array{Symbol}(undef, M)
-    Avars = Array{Symbol}(undef, M)
-    stridevars = Array{Symbol}(undef, (N, M))
-    for j in 1:M
-        Ivars[j] = Symbol(:I, j)
-        Avars[j] = Symbol(:A, j)
-        for i in 1:N
-            stridevars[i, j] = Symbol(:stride_, i, :_, j)
-        end
-    end
-
-    # useful expressions
-    pre1ex = Expr(:block)
-    pre2ex = Expr(:block)
-    pre3ex = Expr(:block)
-    push!(pre1ex.args, :(dims = size(arrays[1])))
-    for j in 1:M
-        push!(pre1ex.args, :($(Avars[j]) = arrays[$j]))
-        push!(pre3ex.args, :($(Ivars[j]) = offset($(Avars[j])) + 1))
-        for i in 1:N
-            push!(pre2ex.args, :($(stridevars[i, j]) = stride($(Avars[j]), $i)))
-        end
-    end
-
-    fcallex = Expr(:call, :f)
-    for j in 2:M
-        push!(fcallex.args, :($(Avars[j])[ParentIndex($(Ivars[j]))]))
-    end
-    lhsex = :(A1[ParentIndex($(Ivars[1]))])
-
-    stepstride1ex = Vector{Expr}(undef, N)
-    stepstride2ex = Vector{Expr}(undef, N)
-    returnstride1ex = Vector{Expr}(undef, N)
-    returnstride2ex = Vector{Expr}(undef, N)
-    for i in 1:N
-        stepstride1ex[i] = :($(Ivars[1]) += $(stridevars[i, 1]))
-        returnstride1ex[i] = :($(Ivars[1]) -= $(blockdimvars[i]) * $(stridevars[i, 1]))
-        stepex = Expr(:block)
-        returnex = Expr(:block)
-        for j in 2:M
-            push!(stepex.args, :($(Ivars[j]) += $(stridevars[i, j])))
-            push!(returnex.args, :($(Ivars[j]) -= $(blockdimvars[i]) * $(stridevars[i, j])))
-        end
-        stepstride2ex[i] = stepex
-        returnstride2ex[i] = returnex
-    end
-
-    outerstepstrideex = Vector{Expr}(undef, N)
-    outerreturnstrideex = Vector{Expr}(undef, N)
-    for i in 1:N
-        stepex = Expr(:block)
-        returnex = Expr(:block)
-        for j in 1:M
-            push!(stepex.args, :($(Ivars[j]) += $(blockdimvars[i]) * $(stridevars[i, j])))
-            push!(returnex.args, :($(Ivars[j]) -= dims[$i] * $(stridevars[i, j])))
-        end
-        outerstepstrideex[i] = stepex
-        outerreturnstrideex[i] = returnex
-    end
-
-    # Unit-stride fast path for the innermost (vectorized) loop dimension.
-    # We special-case for contiguous loads/stores to avoid SIMD gather/scatter
-    # in favor of SIMD load/store, which streams memory more efficiently.
-    unitstep1ex = :($(Ivars[1]) += 1)
-    unitstep2ex = Expr(:block)
-    for j in 2:M
-        push!(unitstep2ex.args, :($(Ivars[j]) += 1))
-    end
-    firststrides = Expr(:tuple, (stridevars[1, j] for j in 1:M)...)
-    unitstridecond = :(all(==(1), $firststrides))
-    inputfirststrides = Expr(:tuple, (stridevars[1, j] for j in 2:M)...)
-    inputunitstridecond = :(all(==(1), $inputfirststrides))
-
-    i = 1
-    if op == Nothing
-        # Non-reducing (map!/permute/...): each destination element is written once,
-        # so skip the reduction-only `iszero` hoist below. Whether the innermost loop
-        # has unit stride is loop invariant, and is selected by the caller via `unit`.
-        ex = Expr(:(=), lhsex, fcallex)
-        if N >= 1
-            step1ex, step2ex = unit ? (unitstep1ex, unitstep2ex) : (stepstride1ex[i], stepstride2ex[i])
-            ex = quote
-                @simd for $(innerloopvars[i]) in Base.OneTo($(blockdimvars[i]))
-                    $ex
-                    $step1ex
-                    $step2ex
-                end
-                $(returnstride1ex[i])
-                $(returnstride2ex[i])
-            end
-        end
-    else
-        ex = Expr(:(=), lhsex, Expr(:call, :op, lhsex, fcallex))
-        exa = Expr(:(=), :a, Expr(:call, :op, :a, fcallex))
-        if N >= 1
-            ex = quote
-                if iszero($(stridevars[1, 1])) # explicitly hoist A1[I1] out of loop
-                    a = $lhsex
-                    # the loop only vectorizes if unit strides are explicit
-                    if $inputunitstridecond
-                        @simd for $(innerloopvars[i]) in Base.OneTo($(blockdimvars[i]))
-                            $exa
-                            $unitstep2ex
-                        end
-                    else
-                        @simd for $(innerloopvars[i]) in Base.OneTo($(blockdimvars[i]))
-                            $exa
-                            $(stepstride2ex[i])
-                        end
-                    end
-                    $lhsex = a
-                    $(returnstride2ex[i])
-                elseif $unitstridecond
-                    @simd for $(innerloopvars[i]) in Base.OneTo($(blockdimvars[i]))
-                        $ex
-                        $unitstep1ex
-                        $unitstep2ex
-                    end
-                    $(returnstride1ex[i])
-                    $(returnstride2ex[i])
-                else
-                    @simd for $(innerloopvars[i]) in Base.OneTo($(blockdimvars[i]))
-                        $ex
-                        $(stepstride1ex[i])
-                        $(stepstride2ex[i])
-                    end
-                    $(returnstride1ex[i])
-                    $(returnstride2ex[i])
-                end
-            end
-        end
-    end
-    for outer i in 2:N
-        ex = quote
-            for $(innerloopvars[i]) in Base.OneTo($(blockdimvars[i]))
-                $ex
-                $(stepstride1ex[i])
-                $(stepstride2ex[i])
-            end
-            $(returnstride1ex[i])
-            $(returnstride2ex[i])
-        end
-    end
-
-    if initop !== Nothing
-        initex = Expr(:(=), lhsex, Expr(:call, :initop, lhsex))
-        i = 1
-        if N >= 1
-            initex = quote
-                $(initblockdimvars[i]) = ifelse(
-                    iszero($(stridevars[i, 1])), 1,
-                    $(blockdimvars[i])
-                )
-                @simd for $(innerloopvars[i]) in Base.OneTo($(initblockdimvars[i]))
-                    $initex
-                    $(stepstride1ex[i])
-                end
-                $(Ivars[1]) -= $(initblockdimvars[i]) * $(stridevars[i, 1])
-            end
-        end
-        for outer i in 2:N
-            initex = quote
-                $(initblockdimvars[i]) = ifelse(
-                    iszero($(stridevars[i, 1])), 1,
-                    $(blockdimvars[i])
-                )
-                for $(innerloopvars[i]) in Base.OneTo($(initblockdimvars[i]))
-                    $initex
-                    $(stepstride1ex[i])
-                end
-                $(Ivars[1]) -= $(initblockdimvars[i]) * $(stridevars[i, 1])
-            end
-        end
-        ex = quote
-            if $(initvars[1])
-                $initex
-            end
-            $ex
-        end
-    end
-
-    if !blocked
-        # a single block spanning the full dimensions: no block loops needed
-        dimsex = Expr(:block, (:($(blockdimvars[i]) = dims[$i]) for i in 1:N)...)
-        return quote
-            $pre1ex
-            $pre2ex
-            $pre3ex
-            $dimsex
-            $(initvars[1]) = true
-            @inbounds $ex
-            return nothing
-        end
-    end
-
-    if initop === Nothing
-        for outer i in 1:N
-            ex = quote
-                $(blockloopvars[i]) = 1
-                while $(blockloopvars[i]) <= dims[$i]
-                    $(blockdimvars[i]) = min(blocks[$i], dims[$i] - $(blockloopvars[i]) + 1)
-                    $ex
-                    $(outerstepstrideex[i])
-                    $(blockloopvars[i]) += blocks[$i]
-                end
-                $(outerreturnstrideex[i])
-            end
-        end
-        ex = quote
-            $pre1ex
-            $pre2ex
-            $pre3ex
-            @inbounds $ex
-            return nothing
-        end
-    else
-        for outer i in 1:N
-            ex = quote
-                $(initvars[i]) = $(initvars[i + 1])
-                $(blockloopvars[i]) = 1
-                while $(blockloopvars[i]) <= dims[$i]
-                    $(blockdimvars[i]) = min(blocks[$i], dims[$i] - $(blockloopvars[i]) + 1)
-                    $ex
-                    $(initvars[i]) &= !iszero($(stridevars[i, 1]))
-                    $(outerstepstrideex[i])
-                    $(blockloopvars[i]) += blocks[$i]
-                end
-                $(outerreturnstrideex[i])
-            end
-        end
-        ex = quote
-            $pre1ex
-            $pre2ex
-            $pre3ex
-            $(initvars[N + 1]) = true
-            @inbounds $ex
-            return nothing
-        end
-    end
-    return ex
+# The unblocked kernel is inlined, which saves a few nanoseconds per call; the blocked kernel is not.
+@inline function _mapreduce_kernel!(
+        f::F, op::OP, initop::IOP, ::Nothing, arrays::Tuple{StridedView, Vararg{StridedView}}
+    ) where {F, OP, IOP}
+    dims = size(arrays[1])
+    S = _stridesperdim(arrays)
+    I = map(a -> offset(a) + 1, arrays)
+    initop === nothing || _initloops!(initop, arrays[1], dims, map(first, S), I[1])
+    _kernelloops!(f, op, arrays, dims, S, I)
+    return nothing
+end
+function _mapreduce_kernel!(
+        f::F, op::OP, initop::IOP, blocks::Dims, arrays::Tuple{StridedView, Vararg{StridedView}}
+    ) where {F, OP, IOP}
+    dims = size(arrays[1])
+    S = _stridesperdim(arrays)
+    I = map(a -> offset(a) + 1, arrays)
+    _blockloops!(f, op, initop, arrays, dims, blocks, S, I, true, (), S)
+    return nothing
 end
 
-# `arrays` have to share the same size
-# `blocks` holds the block size for each dimension, or is `nothing` to loop over the full dimensions without blocking.
-# The unblocked kernel is inlined, which saves a few nanoseconds per call; the blocked kernel is not.
-@generated function _mapreduce_kernel!(
-        (f), (op), (initop), blocks::Union{Nothing, Dims},
-        arrays::Tuple{StridedView, Vararg{StridedView}}
-    )
-    N = ndims(fieldtype(arrays, 1))
-    M = fieldcount(arrays)
-    blocked = blocks !== Nothing
-    inlinemeta = blocked ? nothing : Expr(:meta, :inline)
-    if op !== Nothing
-        return quote
-            $inlinemeta
-            $(_mapreduce_kernel_expr(f, op, initop, N, M; blocked))
-        end
+@inline function _stridesperdim(
+        arrays::Tuple{StridedView{<:Any, N}, Vararg{StridedView{<:Any, N}}}
+    ) where {N}
+    allstrides = map(strides, arrays)
+    return ntuple(d -> map(s -> @inbounds(s[d]), allstrides), Val(N))
+end
+
+# Loops over the blocks of all dimensions, the last one outermost. `bdims` collects the sizes
+# of the current block, `init` whether its entries of `A1` have not been visited before, and
+# `Sall` holds the strides of all dimensions.
+@inline function _blockloops!(
+        f::F, op::OP, initop::IOP, arrays, ::Tuple{}, ::Tuple{}, ::Tuple{}, I, init::Bool,
+        bdims, Sall
+    ) where {F, OP, IOP}
+    if initop !== nothing && init
+        _initloops!(initop, arrays[1], bdims, map(first, Sall), I[1])
     end
-    # select the unit-stride variant of the innermost loop once, instead of in every iteration
-    unitcond = Expr(:call, :all, :(==(1)), Expr(:tuple, (:(stride(arrays[$j], 1)) for j in 1:M)...))
-    return quote
-        $inlinemeta
-        if $unitcond
-            $(_mapreduce_kernel_expr(f, op, initop, N, M; unit = true, blocked))
+    _kernelloops!(f, op, arrays, bdims, Sall, I)
+    return nothing
+end
+@inline function _blockloops!(
+        f::F, op::OP, initop::IOP, arrays, dims::Tuple, blocks::Tuple, S::Tuple, I,
+        init::Bool, bdims, Sall
+    ) where {F, OP, IOP}
+    d, b, s = last(dims), last(blocks), last(S)
+    J = 1
+    while J <= d
+        bd = min(b, d - J + 1)
+        _blockloops!(
+            f, op, initop, arrays, Base.front(dims), Base.front(blocks), Base.front(S), I, init,
+            (bd, bdims...), Sall
+        )
+        # later blocks along a reduction dimension visit the same entries of `A1`
+        init &= !iszero(first(s))
+        I = map((i, si) -> i + bd * si, I, s)
+        J += b
+    end
+    return nothing
+end
+
+# Loops over all dimensions but the first, the last one outermost, and calls `inner!` for the
+# first one, with its size, the strides of all arrays along it and the current indices.
+@inline _loops!(inner!::G, dims::Tuple{Int}, S::Tuple{Any}, I) where {G} = inner!(dims[1], S[1], I)
+@inline function _loops!(inner!::G, dims::Tuple, S::Tuple, I) where {G}
+    s = last(S)
+    for _ in Base.OneTo(last(dims))
+        _loops!(inner!, Base.front(dims), Base.front(S), I)
+        I = map(+, I, s)
+    end
+    return nothing
+end
+
+@inline function _kernelloops!(f::F, op::OP, arrays, dims, S, I) where {F, OP}
+    if op !== nothing
+        _loops!(@inline((n, s, I) -> _innerreduce!(f, op, arrays, n, s, I)), dims, S, I)
+    elseif all(isone, first(S))
+        # select the unit-stride variant of the innermost loop once, instead of in every
+        # iteration; contiguous loads and stores vectorize better than gathers and scatters
+        _loops!(@inline((n, s, I) -> _innermap!(f, arrays, n, Val(1), I)), dims, S, I)
+    else
+        _loops!(@inline((n, s, I) -> _innermap!(f, arrays, n, s, I)), dims, S, I)
+    end
+    return nothing
+end
+
+@inline _step(I, s) = map(+, I, s)
+@inline _step(I, ::Val{1}) = map(i -> i + 1, I)
+@inline _args(arrays, I) = map((a, i) -> @inbounds(a[ParentIndex(i)]), arrays, I)
+
+# innermost loop of the map kernel: `n` entries with strides `s` (or unit strides)
+@inline function _innermap!(f::F, arrays, n::Int, s, I) where {F}
+    A1, As = arrays[1], tail(arrays)
+    @simd for _ in Base.OneTo(n)
+        @inbounds A1[ParentIndex(I[1])] = f(_args(As, tail(I))...)
+        I = _step(I, s)
+    end
+    return nothing
+end
+
+# innermost loop of the reduction kernel
+@inline function _innerreduce!(f::F, op::OP, arrays, n::Int, s, I) where {F, OP}
+    A1, As = arrays[1], tail(arrays)
+    i1, Is, ss = I[1], tail(I), tail(s)
+    if iszero(s[1]) # the same entry of `A1` in every iteration: accumulate in a register
+        a = @inbounds A1[ParentIndex(i1)]
+        if all(isone, ss) # unit strides need to be explicit for this loop to vectorize
+            @simd for _ in Base.OneTo(n)
+                a = op(a, f(_args(As, Is)...))
+                Is = _step(Is, Val(1))
+            end
         else
-            $(_mapreduce_kernel_expr(f, op, initop, N, M; unit = false, blocked))
+            @simd for _ in Base.OneTo(n)
+                a = op(a, f(_args(As, Is)...))
+                Is = _step(Is, ss)
+            end
+        end
+        @inbounds A1[ParentIndex(i1)] = a
+    elseif all(isone, s)
+        @simd for _ in Base.OneTo(n)
+            @inbounds A1[ParentIndex(I[1])] = op(A1[ParentIndex(I[1])], f(_args(As, tail(I))...))
+            I = _step(I, Val(1))
+        end
+    else
+        @simd for _ in Base.OneTo(n)
+            @inbounds A1[ParentIndex(I[1])] = op(A1[ParentIndex(I[1])], f(_args(As, tail(I))...))
+            I = _step(I, s)
         end
     end
+    return nothing
+end
+
+# applies `initop` to the entries of `A1` in a block of size `dims`, visiting every entry
+# once: dimensions along which `A1` has stride zero are not looped over
+@inline function _initloops!(initop::IOP, A1, dims, s1, i1::Int) where {IOP}
+    dims′ = map((d, s) -> ifelse(iszero(s), 1, d), dims, s1)
+    _loops!(@inline((n, s, I) -> _innerinit!(initop, A1, n, s[1], I[1])), dims′, map(tuple, s1), (i1,))
+    return nothing
+end
+@inline function _innerinit!(initop::IOP, A1, n::Int, s::Int, i::Int) where {IOP}
+    @simd for _ in Base.OneTo(n)
+        @inbounds A1[ParentIndex(i)] = initop(A1[ParentIndex(i)])
+        i += s
+    end
+    return nothing
 end
 
 function indexorder(strides::NTuple{N, Int}) where {N}
