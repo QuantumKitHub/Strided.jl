@@ -187,6 +187,24 @@ function order_and_fuse_dims(arrays::Tuple{Vararg{StridedView}})
     return map((a, s) -> unsafe_stridedview(a, dims, s), arrays, allstrides)
 end
 
+# Reverses the loops along the dimensions along which the output has a negative stride or, if
+# the output has stride zero, the first input that moves along them, so that these arrays are
+# traversed towards increasing addresses. Arrays that are all reversed along the same dimensions
+# can then be fused and traversed with unit strides. The order in which the entries are visited
+# does not affect the result, as for the reordering of the loops.
+@inline function _flipnegative(arrays::Tuple{StridedView{<:Any, N}, Vararg{StridedView{<:Any, N}}}) where {N}
+    dims = size(arrays[1])
+    allstrides = map(strides, arrays)
+    flips = ntuple(i -> _firstnonzero(map(s -> @inbounds(s[i]), allstrides)) < 0, Val(N))
+    any(flips) || return arrays
+    return map(arrays, allstrides) do a, s
+        shift = sum(map((f, d, si) -> ifelse(f, (d - 1) * si, 0), flips, dims, s))
+        return unsafe_stridedview(a, dims, map((f, si) -> ifelse(f, -si, si), flips, s), offset(a) + shift)
+    end
+end
+_firstnonzero(::Tuple{}) = 0
+_firstnonzero(s::Tuple) = iszero(s[1]) ? _firstnonzero(tail(s)) : s[1]
+
 # Each stride rank gets enough bits to hold all array votes without carries.
 # The output array gets two votes; each input gets one.
 function _importance(dims::NTuple{N, Int}, stride_orders::NTuple{M, NTuple{N, Int}}) where {N, M}
@@ -198,9 +216,10 @@ function _importance(dims::NTuple{N, Int}, stride_orders::NTuple{M, NTuple{N, In
     return importance .* (dims .> 1)
 end
 
-# Per-dimension cost used by the blocking and thread-splitting heuristics,
-# derived from the minimum (doubled) stride across arrays.
-_computecosts(strides) = map(a -> ifelse(iszero(a), 1, a << 1), map(min, strides...))
+# Per-dimension cost used by the blocking and thread-splitting heuristics: twice the smallest
+# absolute stride among the arrays that move along the dimension, or 1 if none does.
+_computecosts(strides) = map(s -> ifelse(s == typemax(Int), 1, s << 1), map(_minabsstride, strides...))
+_minabsstride(s::Int...) = minimum(x -> ifelse(iszero(x), typemax(Int), abs(x)), s)
 
 # Inputs with at most this many elements skip the blocking and the threading: at these sizes
 # everything is cache resident, and the fixed cost of planning outweighs what it saves.
@@ -255,13 +274,17 @@ end
 
 const MINTHREADLENGTH = 1 << 15 # minimal length before any kind of threading is applied
 function _mapreduce_block!(f::F, op::OP, initop::I, arrays) where {F, OP, I}
+    if any(a -> any(<(0), strides(a)), arrays)
+        arrays = order_and_fuse_dims(_flipnegative(arrays))
+    end
     dims = size(arrays[1])
     allstrides = map(strides, arrays)
     costs = _computecosts(allstrides)
-    bytestrides = map((array, stride) -> sizeof(eltype(array)) .* stride, arrays, allstrides)
+    bytestrides = map((array, stride) -> sizeof(eltype(array)) .* abs.(stride), arrays, allstrides)
     memoryregion = totalmemoryregion(dims, bytestrides)
-    # When the estimated footprint fits, the full dimensions are already optimal.
-    blocks = if memoryregion <= BLOCKMEMORYSIZE
+    # When the estimated footprint fits, or no cache lines are reused, the full dimensions are
+    # already optimal.
+    blocks = if memoryregion <= BLOCKMEMORYSIZE || !_needsblocking(dims, bytestrides, BLOCKMEMORYSIZE)
         dims
     else
         strideorders = map(indexorder, allstrides)
@@ -323,8 +346,10 @@ function _mapreduce_threaded!(
     if nthreads == 1 || prod(dims) <= MINTHREADLENGTH
         return _mapreduce_kernel!(f, op, initop, blocks, _shiftoutput(arrays, spacing, taskindex))
     end
+    # split the dimension with the largest cost, which may also cut through a block: both
+    # halves of a block then have a smaller footprint, and unblocked plans can be split at all
     i = _lastargmax((dims .- 1) .* costs)
-    if iszero(costs[i]) || dims[i] <= min(blocks[i], 1024)
+    if iszero(costs[i]) || dims[i] <= 1
         return _mapreduce_kernel!(f, op, initop, blocks, _shiftoutput(arrays, spacing, taskindex))
     end
     di = dims[i]
@@ -574,6 +599,32 @@ function _computeblocks(
         blocks = TupleTools.setindex(blocks, blocks[i] - 1, i)
     end
     return blocks
+end
+
+# Blocking only helps if some array visits cache lines again after the inner loops have moved
+# on: because it has a smaller stride along an outer loop than the extent of the inner loops
+# (e.g. a permuted array), or because it has stride zero along an outer loop while moving along
+# the inner ones (e.g. the output of a reduction, or a broadcast input). Arrays whose strides
+# increase along the loops load every cache line once, and blocking them only shortens their
+# contiguous runs. Reuse through a zero stride only requires blocking if the reused data does not
+# fit into `blocksize`. Strided reuse always gets blocked, since the estimate of the footprint
+# ignores conflicts between strided cache lines, e.g. power-of-two strides mapping to the same
+# cache sets. `bytestrides` holds absolute strides in bytes.
+function _needsblocking(dims::Dims{N}, bytestrides::Tuple{Vararg{Dims{N}}}, blocksize::Int) where {N}
+    for s in bytestrides
+        span = 0 # extent in bytes of the loops inside loop `p`
+        for p in 2:N
+            span = max(span, (dims[p - 1] - 1) * s[p - 1])
+            (dims[p] > 1 && span > 0) || continue
+            if iszero(s[p])
+                innerdims = ntuple(i -> ifelse(i < p, dims[i], 1), Val(N))
+                totalmemoryregion(innerdims, (s,)) > blocksize && return true
+            elseif s[p] <= span
+                return true
+            end
+        end
+    end
+    return false
 end
 
 const _cachelinelength = 64
