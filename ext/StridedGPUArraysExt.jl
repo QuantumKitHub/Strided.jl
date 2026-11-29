@@ -112,7 +112,8 @@ function Strided._mapreduce_order!(
         f, op, initop,
         arrays::Tuple{GPUStridedView{TO, N}, Vararg{GPUStridedView{<:Any, N}}}
     ) where {TO, N}
-    N == 0 && return _mapreduce_scalar!(f, op, initop, arrays)
+    # a single element (any number of dimensions, all of size 1) needs no kernel launch
+    prod(size(arrays[1])) == 1 && return _mapreduce_scalar!(f, op, initop, arrays)
     arrays = Strided.order_and_fuse_dims(arrays)
 
     out = arrays[1]
@@ -137,7 +138,7 @@ function Strided._mapreduce_order!(
     return nothing
 end
 
-# 0-dimensional case: a kernel launch is not worth it, use scalar indexing instead
+# single-element case: a kernel launch is not worth it, use scalar indexing instead
 function _mapreduce_scalar!(f, op, initop, arrays)
     out = arrays[1]
     iout = ParentIndex(Strided.offset(out) + 1)
