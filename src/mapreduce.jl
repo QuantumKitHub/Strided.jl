@@ -463,6 +463,8 @@ function _mapreduce_kernel_expr(
     end
     firststrides = Expr(:tuple, (stridevars[1, j] for j in 1:M)...)
     unitstridecond = :(all(==(1), $firststrides))
+    inputfirststrides = Expr(:tuple, (stridevars[1, j] for j in 2:M)...)
+    inputunitstridecond = :(all(==(1), $inputfirststrides))
 
     i = 1
     if op == Nothing
@@ -489,9 +491,17 @@ function _mapreduce_kernel_expr(
             ex = quote
                 if iszero($(stridevars[1, 1])) # explicitly hoist A1[I1] out of loop
                     a = $lhsex
-                    @simd for $(innerloopvars[i]) in Base.OneTo($(blockdimvars[i]))
-                        $exa
-                        $(stepstride2ex[i])
+                    # the loop only vectorizes if unit strides are explicit
+                    if $inputunitstridecond
+                        @simd for $(innerloopvars[i]) in Base.OneTo($(blockdimvars[i]))
+                            $exa
+                            $unitstep2ex
+                        end
+                    else
+                        @simd for $(innerloopvars[i]) in Base.OneTo($(blockdimvars[i]))
+                            $exa
+                            $(stepstride2ex[i])
+                        end
                     end
                     $lhsex = a
                     $(returnstride2ex[i])
