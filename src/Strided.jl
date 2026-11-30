@@ -53,12 +53,7 @@ function __init__()
     return set_num_threads(Base.Threads.nthreads())
 end
 
-# Errors are thrown from `@noinline` functions, so that building the exception and its
-# message does not end up in the code of the (often inlined) callers. Messages start with a
-# lowercase letter, as in Base, and say which sizes did not match; messages with
-# interpolation are `LazyString`s, so that they are only built when they are shown.
-# The check and error for permutations are those of StridedViews.jl (`_isperm` and
-# `_throw_invalidperm`).
+# Errors are thrown with `@noinline` to keep callers simple
 @noinline function _throw_map_dimensionmismatch(dstsize::Dims, srcsize::Dims)
     throw(DimensionMismatch(lazy"dimensions must match: destination has size $dstsize, source has size $srcsize"))
 end

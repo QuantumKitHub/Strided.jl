@@ -113,7 +113,7 @@ function Strided._mapreduce_order!(
         arrays::Tuple{GPUStridedView{TO, N}, Vararg{GPUStridedView{<:Any, N}}}
     ) where {TO, N}
     # a single element (any number of dimensions, all of size 1) needs no kernel launch
-    prod(size(arrays[1])) == 1 && return _mapreduce_scalar!(f, op, initop, arrays)
+    length(arrays[1]) == 1 && return _mapreduce_scalar!(f, op, initop, arrays)
     arrays = Strided.order_and_fuse_dims(arrays)
 
     out = arrays[1]
@@ -130,10 +130,10 @@ function Strided._mapreduce_order!(
 
     backend = KernelAbstractions.get_backend(parent(out))
     kernel! = _mapreduce_gpu_kernel!(backend)
-    ops = _get_op.(arrays)
+    ops = map(_get_op, arrays)
     kernel!(
         f, op, initop, dims_red, map(strides, arrays), map(Strided.offset, arrays), ops,
-        parent.(arrays); ndrange = dims_out
+        map(parent, arrays); ndrange = dims_out
     )
     return nothing
 end

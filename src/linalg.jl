@@ -96,12 +96,12 @@ _scale!(C::StridedView, β::Number) = iszero(β) ? fill!(C, zero(eltype(C))) : r
 # The stride of a dimension of size 1 does not matter, and neither do the strides of an empty
 # matrix: `_blaslayout` replaces them by values that satisfy these conditions.
 function _isblaslayout(m::Int, n::Int, s1::Int, s2::Int)
-    (m == 0 || n == 0) && return true
-    return (m == 1 || s1 == 1) && (n == 1 || s2 >= m)
+    return (m == 0 || n == 0) ||
+        ((m == 1 || s1 == 1) && (n == 1 || s2 >= m))
 end
 function _blaslayout(A::StridedView{<:Any, 2})
     (m, n), (s1, s2) = size(A), strides(A)
-    isempty = m == 0 || n == 0
+    isempty = m == 0 | n == 0
     s1′ = ifelse(isempty | (m == 1), 1, s1)
     s2′ = ifelse(isempty | (n == 1), max(m, 1), s2)
     return unsafe_stridedview(A, (m, n), (s1′, s2′))
