@@ -127,18 +127,9 @@ function _mapreducedim!(
     return arrays[1]
 end
 
-# Fuse dimensions if possible: merge a dimension into the preceding one when the two are
-# contiguous in *every* array. Merged dimensions fold their extent into the preceding one and
-# become size 1. Returns the new sizes and strides.
-# The stride of a size 1 dimension does not affect the iteration, so size 1 dimensions are
-# skipped: they always merge into the preceding dimension, and their strides are never used.
-# A dimension `i` of size > 1 merges when `s[i] == dims[j] * s[j]` in every array, with `j` the
-# preceding dimension of size > 1. If there is none, i.e. all dimensions before `i` have size 1,
-# then `i` merges into the first dimension, which takes over its strides. Hence neither a
-# leading size 1 dimension, nor a size 1 dimension with an arbitrary stride (e.g. after
-# `permutedims!`, which skips stride normalization) prevents fusing.
-# The merge flags are computed by a fully unrolled scan that carries the size and strides of
-# the preceding dimension of size > 1, followed by a fully unrolled scan that folds the extents.
+# Fuse dimensions if possible: merge a dimension into the preceding one when the two are contiguous in *every* array.
+# Returns the new sizes and strides.
+# The stride of a size 1 dimension does not affect the iteration, so size 1 dimensions always merge into the preceding dimension, and their strides are never used.
 _fusedims(dims::Tuple{}, allstrides::Tuple) = dims, allstrides
 @inline function _fusedims(dims::NTuple{N, Int}, allstrides::Tuple) where {N}
     merges = (
@@ -215,11 +206,7 @@ _computecosts(strides) = map(a -> ifelse(iszero(a), 1, a << 1), map(min, strides
 # everything is cache resident, and the fixed cost of planning outweighs what it saves.
 const MAXNAIVELENGTH = 1 << 12
 
-# Whether the first dimension has the smallest nonzero stride in `strides`, i.e. whether a loop
-# order with the first dimension innermost traverses this array as densely as possible.
-# Dimensions of size 1 are ignored, since their strides do not matter, and so is an array with
-# stride zero along the first dimension (e.g. the output of a reduction over that dimension),
-# for which the order of the innermost loop does not matter.
+# Check if traversal is "dense": smallest stride goes first, ignoring size 1 and reduction dimensinos.
 @inline function _smallestfirst(dims::Dims, strides::Dims)
     s1 = abs(strides[1])
     iszero(s1) && return false
@@ -232,12 +219,6 @@ end
 
 # Pipeline entry point. All arrays are expected to have the same size, with broadcast and
 # reduction dimensions encoded as zero strides (see `promoteshape`).
-#   order → fuse → order (reshaping the views) → block → kernel
-# Fusing needs ordered entries, and the final order pass brings remaining size 1 dims to the end.
-# Small inputs (see `MAXNAIVELENGTH`) skip the blocking and run the unblocked kernel. They keep
-# the given loop order (after fusing contiguous dimensions) if, for at least one array, the
-# first dimension has the smallest stride; otherwise no array is traversed densely by the
-# innermost loop, and the dimensions are ordered first.
 @inline function _mapreduce_order!(
         f::F, op::OP, initop::I, arrays::Tuple{Vararg{StridedView}}
     ) where {F, OP, I}
@@ -635,11 +616,9 @@ function _mapreduce_kernel_expr(
     return ex
 end
 
-# The loop bounds, strides and offsets are all taken from `arrays`, which have to share the
-# same size; `blocks` holds the block size for each dimension, or is `nothing` to loop over
-# the full dimensions without blocking.
-# The unblocked kernel is only called on the small-input path of `_mapreduce_order!` and is
-# inlined there, which saves a few nanoseconds per call; the blocked kernel is not inlined.
+# `arrays` have to share the same size
+# `blocks` holds the block size for each dimension, or is `nothing` to loop over the full dimensions without blocking.
+# The unblocked kernel is inlined, which saves a few nanoseconds per call; the blocked kernel is not.
 @generated function _mapreduce_kernel!(
         (f), (op), (initop), blocks::Union{Nothing, Dims},
         arrays::Tuple{StridedView, Vararg{StridedView}}
