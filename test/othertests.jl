@@ -485,3 +485,119 @@ end
         end
     end
 end
+
+@testset "fusing dimensions" begin
+    # the parent indices visited by a layout, in iteration order
+    visited(dims, strides) = vec([sum((Tuple(I) .- 1) .* strides; init = 0) for I in CartesianIndices(dims)])
+    fuse(dims, strides...) = Strided._fusedims(dims, strides)
+    @test fuse((1, 1, 3, 4), (5, 5, 1, 3)) == ((12, 1, 1, 1), ((1, 5, 1, 3),))
+    @test fuse((3, 1, 4), (1, 99, 3)) == ((12, 1, 1), ((1, 99, 3),))
+    @test fuse((1, 3, 4), (1, 2, 100)) == ((3, 1, 4), ((2, 2, 100),))
+    @test fuse((1, 3, 1, 4), (1, 1, 7, 3), (0, 0, 9, 0)) == ((12, 1, 1, 1), ((1, 1, 7, 3), (0, 0, 9, 0)))
+    @test fuse((1, 3, 1, 4), (1, 1, 7, 3), (0, 1, 9, 0)) == ((3, 1, 1, 4), ((1, 1, 7, 3), (1, 1, 9, 0)))
+    @test fuse((1, 1), (4, 5)) == ((1, 1), ((4, 5),))
+    @test fuse((), ()) == ((), ((),))
+    for N in 1:6, _ in 1:500
+        dims = ntuple(_ -> rand((1, 1, 2, 3)), N)
+        allstrides = ntuple(_ -> ntuple(_ -> rand((0, 1, 2, 3, 6, -2)), N), rand(1:3))
+        fdims, fstrides = @inferred Strided._fusedims(dims, allstrides)
+        @test prod(fdims) == prod(dims)
+        for (s, fs) in zip(allstrides, fstrides)
+            @test visited(fdims, fs) == visited(dims, s)
+        end
+    end
+    # through the pipeline, with size 1 dimensions in all positions
+    for dims in ((1, 3, 4, 1), (1, 1, 5, 2), (2, 1, 1, 3), (1, 70, 1, 70)), p in ((1, 2, 3, 4), (2, 1, 3, 4), (4, 3, 2, 1), (3, 1, 4, 2))
+        A = randn(dims)
+        B = StridedView(zeros(size(A)[collect(p)]...))
+        @test permutedims!(B, StridedView(A), p) == permutedims(A, p)
+        C = StridedView(zeros(size(A)[collect(p)]...))
+        @test copy!(C, permutedims(StridedView(A), p)) == permutedims(A, p)
+        R = StridedView(randn(dims...))
+        @test (StridedView(copy(A)) .+= R) ≈ A .+ R
+    end
+end
+
+@testset "loop order of small inputs" begin
+    sf = Strided._smallestfirst
+    @test sf((4, 4), (1, 4))
+    @test sf((4, 4), (2, 8)) # no unit stride, but the smallest one comes first
+    @test !sf((4, 4), (4, 1))
+    @test sf((4, 1, 4), (2, 1, 8)) # size 1 dimensions are ignored
+    @test sf((4, 4), (2, 0)) # zero strides are ignored
+    @test !sf((4, 4), (0, 1)) # stride zero along the first dimension does not count
+    @test sf((4, 4), (-1, 4))
+    @test sf((4, 4), (2, 2)) # ties count as smallest first
+    step2(A) = A[ntuple(_ -> 1:2:size(A, 1), ndims(A))...]
+    for n in (2, 3, 5), p in ((1, 2, 3, 4), (3, 4, 1, 2), (4, 3, 2, 1), (2, 1, 4, 3))
+        A = randn(2n, 2n, 2n, 2n)
+        for sA in (step2(StridedView(A)), StridedView(A)[1:n, 1:n, 1:n, 1:n])
+            Ap = permutedims(Array(sA), p)
+            # destination in the given loop order, or permuted so that neither array is
+            for B in (step2(StridedView(zeros(2n, 2n, 2n, 2n))), permutedims(step2(StridedView(zeros(2n, 2n, 2n, 2n))), (4, 3, 2, 1)))
+                if size(B) == size(Ap)
+                    @test copy!(B, permutedims(sA, p)) == Ap
+                end
+            end
+            @test permutedims!(step2(StridedView(zeros(2n, 2n, 2n, 2n))), sA, p) == Ap
+            @test sum(sA) ≈ sum(Array(sA))
+            for dims in ((1,), (2,), (1, 3), (2, 4))
+                b = StridedView(zeros(ntuple(i -> i in dims ? 1 : n, 4)))
+                @test Base.mapreducedim!(identity, +, b, sA) ≈ sum(Array(sA); dims)
+            end
+        end
+    end
+    # both arrays transposed: no array has its smallest stride first
+    A = randn(16, 16)
+    C = transpose(StridedView(zeros(16, 16)))
+    @test copy!(C, transpose(StridedView(A))) == transpose(A)
+end
+
+@testset "blocked kernel with initop and negative output strides" begin
+    # the planner does not split these dimensions for inputs of this size, so call the
+    # blocked kernel directly with small blocks; every block of the output must be
+    # initialized exactly once
+    A = rand(1:9, 8, 6)
+    for outview in (identity, v -> v[end:-1:1, :])
+        out = rand(1:9, 8, 1)
+        o = outview(StridedView(out))
+        expected = 3 .* Array(o) .+ sum(A; dims = 2)
+        arrays = Strided.promoteshape((8, 6), o, StridedView(A))
+        Strided._mapreduce_kernel!(identity, +, x -> 3x, (2, 2), arrays)
+        @test Array(o) == expected
+    end
+end
+
+@testset "error messages" begin
+    function message(f)
+        try
+            f()
+        catch e
+            return e
+        end
+        return nothing
+    end
+    e = message(() -> copy!(StridedView(zeros(2, 3)), StridedView(zeros(3, 2))))
+    @test e isa DimensionMismatch
+    @test e.msg == "dimensions must match: destination has size (2, 3), source has size (3, 2)"
+    e = message(() -> map!(+, StridedView(zeros(2, 3)), StridedView(zeros(2, 3)), StridedView(zeros(2, 4))))
+    @test e.msg == "dimensions must match: destination has size (2, 3), source has size (2, 4)"
+    e = message(() -> Strided.promoteshape((2, 3), StridedView(zeros(4, 3))))
+    @test e isa DimensionMismatch
+    @test e.msg == "array of size (4, 3) can not be broadcast to destination of size (2, 3)"
+    # sizes are reported as given, also when `C` is computed through its transpose
+    for C in (StridedView(zeros(2, 3)), transpose(StridedView(zeros(3, 2))))
+        e = message(() -> mul!(C, StridedView(zeros(2, 4)), StridedView(zeros(5, 3))))
+        @test e isa DimensionMismatch
+        @test e.msg == "incompatible sizes for `mul!(C, A, B)`: C has size (2, 3), A has size (2, 4), B has size (5, 3)"
+    end
+    e = message(() -> mul!(StridedView(zeros(2, 3)), StridedView(zeros(2, 0)), StridedView(zeros(1, 3))))
+    @test e isa DimensionMismatch
+    e = message(() -> permutedims!(StridedView(zeros(2, 3)), StridedView(zeros(3, 2)), (1, 1)))
+    @test e isa ArgumentError
+    @test occursin("permutation of length 2: (1, 1)", e.msg)
+    @test message(() -> permutedims!(StridedView(zeros(2, 3)), StridedView(zeros(3, 2)), [2, 1])) === nothing
+    e = message(() -> mapreduce(identity, (x, y) -> x - y, StridedView(rand(3))))
+    @test e isa ArgumentError
+    @test startswith(e.msg, "cannot determine a neutral element for the reduction operation")
+end
