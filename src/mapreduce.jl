@@ -457,13 +457,13 @@ end
 
 @inline _step(I, s) = map(+, I, s)
 @inline _step(I, ::Val{1}) = map(i -> i + 1, I)
-@inline _args(arrays, I) = map((a, i) -> @inbounds(a[ParentIndex(i)]), arrays, I)
+@inline _apply_f(f::F, arrays, I) where {F} = f(map((a, i) -> @inbounds(a[ParentIndex(i)]), arrays, I)...)
 
 # innermost loop of the map kernel: `n` entries with strides `s` (or unit strides)
 @inline function _innermap!(f::F, arrays, n::Int, s, I) where {F}
     A1, As = arrays[1], tail(arrays)
     @simd for _ in Base.OneTo(n)
-        @inbounds A1[ParentIndex(I[1])] = f(_args(As, tail(I))...)
+        @inbounds A1[ParentIndex(I[1])] = _apply_f(f, As, tail(I))
         I = _step(I, s)
     end
     return nothing
@@ -477,24 +477,24 @@ end
         a = @inbounds A1[ParentIndex(i1)]
         if all(isone, ss) # unit strides need to be explicit for this loop to vectorize
             @simd for _ in Base.OneTo(n)
-                a = op(a, f(_args(As, Is)...))
+                a = op(a, _apply_f(f, As, Is))
                 Is = _step(Is, Val(1))
             end
         else
             @simd for _ in Base.OneTo(n)
-                a = op(a, f(_args(As, Is)...))
+                a = op(a, _apply_f(f, As, Is))
                 Is = _step(Is, ss)
             end
         end
         @inbounds A1[ParentIndex(i1)] = a
     elseif all(isone, s)
         @simd for _ in Base.OneTo(n)
-            @inbounds A1[ParentIndex(I[1])] = op(A1[ParentIndex(I[1])], f(_args(As, tail(I))...))
+            @inbounds A1[ParentIndex(I[1])] = op(A1[ParentIndex(I[1])], _apply_f(f, As, tail(I)))
             I = _step(I, Val(1))
         end
     else
         @simd for _ in Base.OneTo(n)
-            @inbounds A1[ParentIndex(I[1])] = op(A1[ParentIndex(I[1])], f(_args(As, tail(I))...))
+            @inbounds A1[ParentIndex(I[1])] = op(A1[ParentIndex(I[1])], _apply_f(f, As, tail(I)))
             I = _step(I, s)
         end
     end
