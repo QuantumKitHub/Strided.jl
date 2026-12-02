@@ -354,22 +354,9 @@ end
     return (shifted, Base.tail(arrays)...)
 end
 
-# Kernel
-#--------
-# The kernel loops over all entries of `arrays`, which have to share the same size, with the
-# first dimension innermost, and computes `A1 = f(A2, ...)` or, if `op !== nothing`,
-# `A1 = op(A1, f(A2, ...))` for the corresponding entries. Loop bounds, strides and offsets are
-# taken from `arrays`; `blocks` holds the block size for each dimension, or is `nothing` to loop
-# over the full dimensions without blocking. If `initop !== nothing`, `A1 = initop(A1)` is
-# applied to every entry of `A1` before it is first reduced into.
-#
-# The nested loops are built by recursion over the dimensions: every level is an `@inline`
-# function that loops over the last remaining dimension and calls the next level with the
-# others, so that the compiler turns the recursion into nested loops. Throughout, `I` holds
-# the current linear (parent) index of every array, and `S` holds, for every dimension, the
-# strides of all arrays along that dimension.
-
-# The unblocked kernel is inlined, which saves a few nanoseconds per call; the blocked kernel is not.
+# Kernel: `A1 = f(A2, ...)` or `A1 = op(A1, f(A2, ...))`, with nested loops built by inlined
+# recursion over the dimensions. `I`: parent index per array; `S`: strides per dimension.
+# Only the unblocked kernel is inlined.
 @inline function _mapreduce_kernel!(
         f::F, op::OP, initop::IOP, ::Nothing, arrays::Tuple{StridedView, Vararg{StridedView}}
     ) where {F, OP, IOP}
@@ -397,9 +384,7 @@ end
     return ntuple(d -> map(s -> @inbounds(s[d]), allstrides), Val(N))
 end
 
-# Loops over the blocks of all dimensions, the last one outermost. `bdims` collects the sizes
-# of the current block, `init` whether its entries of `A1` have not been visited before, and
-# `Sall` holds the strides of all dimensions.
+# `init`: whether the entries of `A1` in this block are visited for the first time
 @inline function _blockloops!(
         f::F, op::OP, initop::IOP, arrays, ::Tuple{}, ::Tuple{}, ::Tuple{}, I, init::Bool,
         bdims, Sall
@@ -422,7 +407,6 @@ end
             f, op, initop, arrays, Base.front(dims), Base.front(blocks), Base.front(S), I, init,
             (bd, bdims...), Sall
         )
-        # later blocks along a reduction dimension visit the same entries of `A1`
         init &= !iszero(first(s))
         I = map((i, si) -> i + bd * si, I, s)
         J += b
@@ -430,8 +414,7 @@ end
     return nothing
 end
 
-# Loops over all dimensions but the first, the last one outermost, and calls `inner!` for the
-# first one, with its size, the strides of all arrays along it and the current indices.
+# calls `inner!` for the first dimension
 @inline _loops!(inner!::G, dims::Tuple{Int}, S::Tuple{Any}, I) where {G} = inner!(dims[1], S[1], I)
 @inline function _loops!(inner!::G, dims::Tuple, S::Tuple, I) where {G}
     s = last(S)
@@ -446,8 +429,7 @@ end
     if op !== nothing
         _loops!(@inline((n, s, I) -> _innerreduce!(f, op, arrays, n, s, I)), dims, S, I)
     elseif all(isone, first(S))
-        # select the unit-stride variant of the innermost loop once, instead of in every
-        # iteration; contiguous loads and stores vectorize better than gathers and scatters
+        # explicit unit strides vectorize better
         _loops!(@inline((n, s, I) -> _innermap!(f, arrays, n, Val(1), I)), dims, S, I)
     else
         _loops!(@inline((n, s, I) -> _innermap!(f, arrays, n, s, I)), dims, S, I)
@@ -455,54 +437,51 @@ end
     return nothing
 end
 
-@inline _step(I, s) = map(+, I, s)
-@inline _step(I, ::Val{1}) = map(i -> i + 1, I)
+@inline _stepoffsets(I, s) = map(+, I, s)
+@inline _stepoffsets(I, ::Val{1}) = map(i -> i + 1, I)
 @inline _apply_f(f::F, arrays, I) where {F} = f(map((a, i) -> @inbounds(a[ParentIndex(i)]), arrays, I)...)
 
-# innermost loop of the map kernel: `n` entries with strides `s` (or unit strides)
 @inline function _innermap!(f::F, arrays, n::Int, s, I) where {F}
     A1, As = arrays[1], tail(arrays)
     @simd for _ in Base.OneTo(n)
         @inbounds A1[ParentIndex(I[1])] = _apply_f(f, As, tail(I))
-        I = _step(I, s)
+        I = _stepoffsets(I, s)
     end
     return nothing
 end
 
-# innermost loop of the reduction kernel
 @inline function _innerreduce!(f::F, op::OP, arrays, n::Int, s, I) where {F, OP}
     A1, As = arrays[1], tail(arrays)
     i1, Is, ss = I[1], tail(I), tail(s)
-    if iszero(s[1]) # the same entry of `A1` in every iteration: accumulate in a register
+    if iszero(s[1]) # accumulate in a register
         a = @inbounds A1[ParentIndex(i1)]
-        if all(isone, ss) # unit strides need to be explicit for this loop to vectorize
+        if all(isone, ss)
             @simd for _ in Base.OneTo(n)
                 a = op(a, _apply_f(f, As, Is))
-                Is = _step(Is, Val(1))
+                Is = _stepoffsets(Is, Val(1))
             end
         else
             @simd for _ in Base.OneTo(n)
                 a = op(a, _apply_f(f, As, Is))
-                Is = _step(Is, ss)
+                Is = _stepoffsets(Is, ss)
             end
         end
         @inbounds A1[ParentIndex(i1)] = a
     elseif all(isone, s)
         @simd for _ in Base.OneTo(n)
             @inbounds A1[ParentIndex(I[1])] = op(A1[ParentIndex(I[1])], _apply_f(f, As, tail(I)))
-            I = _step(I, Val(1))
+            I = _stepoffsets(I, Val(1))
         end
     else
         @simd for _ in Base.OneTo(n)
             @inbounds A1[ParentIndex(I[1])] = op(A1[ParentIndex(I[1])], _apply_f(f, As, tail(I)))
-            I = _step(I, s)
+            I = _stepoffsets(I, s)
         end
     end
     return nothing
 end
 
-# applies `initop` to the entries of `A1` in a block of size `dims`, visiting every entry
-# once: dimensions along which `A1` has stride zero are not looped over
+# applies `initop` once to every entry of `A1`
 @inline function _initloops!(initop::IOP, A1, dims, s1, i1::Int) where {IOP}
     dims′ = map((d, s) -> ifelse(iszero(s), 1, d), dims, s1)
     _loops!(@inline((n, s, I) -> _innerinit!(initop, A1, n, s[1], I[1])), dims′, map(tuple, s1), (i1,))
