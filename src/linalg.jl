@@ -101,7 +101,7 @@ function _isblaslayout(m::Int, n::Int, s1::Int, s2::Int)
 end
 function _blaslayout(A::StridedView{<:Any, 2})
     (m, n), (s1, s2) = size(A), strides(A)
-    isempty = m == 0 | n == 0
+    isempty = (m == 0) | (n == 0)
     s1′ = ifelse(isempty | (m == 1), 1, s1)
     s2′ = ifelse(isempty | (n == 1), max(m, 1), s2)
     return unsafe_stridedview(A, (m, n), (s1′, s2′))
