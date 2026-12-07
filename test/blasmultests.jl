@@ -109,6 +109,17 @@ end
         C2 = StridedView(fill(T(NaN), 2, 2))
         @test iszero(mul!(C2, op(A2), B2, zero(T), zero(T)))
     end
+
+    # an empty output or outer dimension, with strides that do not form a BLAS layout
+    for T in (Float64, ComplexF64), op in (identity, conj)
+        unsafe_sv = Strided.StridedViews.unsafe_stridedview
+        A3 = unsafe_sv(StridedView(rand(T, 0, 3)), (0, 3), (3, 0))
+        B3 = StridedView(rand(T, 3, 4))
+        C3 = unsafe_sv(StridedView(rand(T, 0, 4)), (0, 4), (4, 0))
+        @test Strided.isblasmatrix(A3) && Strided.isblasmatrix(C3)
+        @test size(mul!(C3, op(A3), B3, one(T), zero(T))) == (0, 4)
+        @test size(mul!(transpose(C3), transpose(B3), op(transpose(A3)), one(T), zero(T))) == (4, 0)
+    end
 end
 
 # small enough to never be split over threads, such that no tasks need to be spawned
