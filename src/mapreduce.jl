@@ -198,8 +198,9 @@ end
     flips = ntuple(i -> _firstnonzero(map(s -> @inbounds(s[i]), allstrides)) < 0, Val(N))
     any(flips) || return arrays
     return map(arrays, allstrides) do a, s
+        flippedstrides = map((f, si) -> ifelse(f, -si, si), flips, s)
         shift = sum(map((f, d, si) -> ifelse(f, (d - 1) * si, 0), flips, dims, s))
-        return unsafe_stridedview(a, dims, map((f, si) -> ifelse(f, -si, si), flips, s), offset(a) + shift)
+        return unsafe_stridedview(a, dims, flippedstrides, offset(a) + shift)
     end
 end
 _firstnonzero(::Tuple{}) = 0
