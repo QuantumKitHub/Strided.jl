@@ -189,19 +189,20 @@ end
 
 # Reverses the loops along the dimensions along which the output has a negative stride or, if
 # the output has stride zero, the first input that moves along them, so that these arrays are
-# traversed towards increasing addresses. Arrays that are all reversed along the same dimensions
-# can then be fused and traversed with unit strides. The order in which the entries are visited
-# does not affect the result, as for the reordering of the loops.
+# traversed towards increasing addresses, and then reorders and fuses the dimensions again, as
+# arrays that are all reversed along the same dimensions can now be fused. The order in which the
+# entries are visited does not affect the result, as for the reordering of the loops.
 @inline function _flipnegative(arrays::Tuple{StridedView{<:Any, N}, Vararg{StridedView{<:Any, N}}}) where {N}
     dims = size(arrays[1])
     allstrides = map(strides, arrays)
     flips = ntuple(i -> _firstnonzero(map(s -> @inbounds(s[i]), allstrides)) < 0, Val(N))
     any(flips) || return arrays
-    return map(arrays, allstrides) do a, s
+    flipped = map(arrays, allstrides) do a, s
         flippedstrides = map((f, si) -> ifelse(f, -si, si), flips, s)
         shift = sum(map((f, d, si) -> ifelse(f, (d - 1) * si, 0), flips, dims, s))
         return unsafe_stridedview(a, dims, flippedstrides, offset(a) + shift)
     end
+    return order_and_fuse_dims(flipped)
 end
 _firstnonzero(::Tuple{}) = 0
 _firstnonzero(s::Tuple) = iszero(s[1]) ? _firstnonzero(tail(s)) : s[1]
@@ -275,9 +276,7 @@ end
 
 const MINTHREADLENGTH = 1 << 15 # minimal length before any kind of threading is applied
 function _mapreduce_block!(f::F, op::OP, initop::I, arrays) where {F, OP, I}
-    if any(a -> any(<(0), strides(a)), arrays)
-        arrays = order_and_fuse_dims(_flipnegative(arrays))
-    end
+    arrays = _flipnegative(arrays)
     dims = size(arrays[1])
     allstrides = map(strides, arrays)
     costs = _computecosts(allstrides)
