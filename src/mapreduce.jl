@@ -187,11 +187,6 @@ function order_and_fuse_dims(arrays::Tuple{Vararg{StridedView}})
     return map((a, s) -> unsafe_stridedview(a, dims, s), arrays, allstrides)
 end
 
-# Reverses the loops along the dimensions along which the output has a negative stride or, if
-# the output has stride zero, the first input that moves along them, so that these arrays are
-# traversed towards increasing addresses, and then reorders and fuses the dimensions again, as
-# arrays that are all reversed along the same dimensions can now be fused. The order in which the
-# entries are visited does not affect the result, as for the reordering of the loops.
 @inline function _flipnegative(arrays::Tuple{StridedView{<:Any, N}, Vararg{StridedView{<:Any, N}}}) where {N}
     dims = size(arrays[1])
     allstrides = map(strides, arrays)
@@ -218,8 +213,7 @@ function _importance(dims::NTuple{N, Int}, stride_orders::NTuple{M, NTuple{N, In
     return importance .* (dims .> 1)
 end
 
-# Per-dimension cost used by the blocking and thread-splitting heuristics: twice the smallest
-# absolute stride among the arrays that move along the dimension, or 1 if none does.
+# Per-dimension cost: twice the smallest nonzero absolute stride, or 1 if all strides are zero.
 _computecosts(strides) = map(s -> ifelse(s == typemax(Int), 1, s << 1), map(_minabsstride, strides...))
 _minabsstride(s::Int...) = minimum(x -> ifelse(iszero(x), typemax(Int), abs(x)), s)
 
@@ -282,8 +276,7 @@ function _mapreduce_block!(f::F, op::OP, initop::I, arrays) where {F, OP, I}
     costs = _computecosts(allstrides)
     bytestrides = map((array, stride) -> sizeof(eltype(array)) .* abs.(stride), arrays, allstrides)
     memoryregion = totalmemoryregion(dims, bytestrides)
-    # When the estimated footprint fits, or no cache lines are reused, the full dimensions are
-    # already optimal.
+    # No blocking if the footprint fits or no cache lines are reused.
     blocks = if memoryregion <= BLOCKMEMORYSIZE || !_needsblocking(dims, bytestrides, BLOCKMEMORYSIZE)
         dims
     else
@@ -346,8 +339,7 @@ function _mapreduce_threaded!(
     if nthreads == 1 || prod(dims) <= MINTHREADLENGTH
         return _mapreduce_kernel!(f, op, initop, blocks, _shiftoutput(arrays, spacing, taskindex))
     end
-    # split the dimension with the largest cost, which may also cut through a block: both
-    # halves of a block then have a smaller footprint, and unblocked plans can be split at all
+    # may cut through a block, so that unblocked plans can be split too
     i = _lastargmax((dims .- 1) .* costs)
     if iszero(costs[i]) || dims[i] <= 1
         return _mapreduce_kernel!(f, op, initop, blocks, _shiftoutput(arrays, spacing, taskindex))
@@ -601,18 +593,11 @@ function _computeblocks(
     return blocks
 end
 
-# Blocking only helps if some array visits cache lines again after the inner loops have moved
-# on: because it has a smaller stride along an outer loop than the extent of the inner loops
-# (e.g. a permuted array), or because it has stride zero along an outer loop while moving along
-# the inner ones (e.g. the output of a reduction, or a broadcast input). Arrays whose strides
-# increase along the loops load every cache line once, and blocking them only shortens their
-# contiguous runs. Reuse through a zero stride only requires blocking if the reused data does not
-# fit into `blocksize`. Strided reuse always gets blocked, since the estimate of the footprint
-# ignores conflicts between strided cache lines, e.g. power-of-two strides mapping to the same
-# cache sets. `bytestrides` holds absolute strides in bytes.
+# Blocking only helps if an outer loop revisits cache lines: through a stride smaller than the
+# span of the inner loops, or through a zero stride if the reused data exceeds `blocksize`.
 function _needsblocking(dims::Dims{N}, bytestrides::Tuple{Vararg{Dims{N}}}, blocksize::Int) where {N}
     for s in bytestrides
-        span = 0 # extent in bytes of the loops inside loop `p`
+        span = 0
         for p in 2:N
             span = max(span, (dims[p - 1] - 1) * s[p - 1])
             (dims[p] > 1 && span > 0) || continue
