@@ -340,10 +340,10 @@ function _mapreduce_threaded!(
         return _mapreduce_kernel!(f, op, initop, blocks, _shiftoutput(arrays, spacing, taskindex))
     end
     # may cut through a block, so that unblocked plans can be split too
-    i = _lastargmax((dims .- 1) .* costs)
-    if iszero(costs[i]) || dims[i] <= 1
-        return _mapreduce_kernel!(f, op, initop, blocks, _shiftoutput(arrays, spacing, taskindex))
-    end
+    work = (dims .- 1) .* costs
+    i = _lastargmax(work)
+    # only partial reductions, once all output dimensions are split to size 1
+    iszero(work[i]) && return _mapreduce_kernel!(f, op, initop, blocks, _shiftoutput(arrays, spacing, taskindex))
     di = dims[i]
     ndi = di >> 1
     nnthreads = nthreads >> 1
