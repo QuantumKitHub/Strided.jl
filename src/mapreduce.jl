@@ -277,11 +277,11 @@ function _mapreduce_block!(f::F, op::OP, initop::I, arrays) where {F, OP, I}
     bytestrides = map((array, stride) -> sizeof(eltype(array)) .* abs.(stride), arrays, allstrides)
     memoryregion = totalmemoryregion(dims, bytestrides)
     # No blocking if the footprint fits or no cache lines are reused.
-    blocks = if memoryregion <= BLOCKMEMORYSIZE || !_needsblocking(dims, bytestrides, BLOCKMEMORYSIZE)
-        dims
+    if memoryregion <= BLOCKMEMORYSIZE || !_needsblocking(dims, bytestrides, BLOCKMEMORYSIZE)
+        blocks = dims # a single block; `nothing` would compile a second kernel
     else
         strideorders = map(indexorder, allstrides)
-        _computeblocks(dims, costs, bytestrides, strideorders, BLOCKMEMORYSIZE, memoryregion)
+        blocks = _computeblocks(dims, costs, bytestrides, strideorders, BLOCKMEMORYSIZE, memoryregion)
     end
 
     if get_num_threads() == 1 || prod(dims) <= MINTHREADLENGTH
