@@ -568,6 +568,41 @@ end
     end
 end
 
+@testset "planning: negative strides and blocking" begin
+    # inputs above `MAXNAIVELENGTH`, so that they are planned and blocked
+    rev(A) = A[ntuple(i -> size(A, i):-1:1, ndims(A))...]
+    A = randn(100, 90)
+    for C in (StridedView(zeros(100, 90)), rev(StridedView(zeros(100, 90))))
+        for X in (StridedView(A), rev(StridedView(A)))
+            @test copy!(C, X) == Array(X)
+            @test (C .= 2 .* X .+ X) ≈ 3 .* Array(X)
+        end
+        @test copy!(C, rev(transpose(StridedView(copy(A'))))) == rev(A)
+    end
+    B = randn(30, 40, 50) # above `MINTHREADLENGTH`
+    for X in (StridedView(B), rev(StridedView(B))), p in ((3, 1, 2), (2, 3, 1))
+        Xp = permutedims(Array(X), p)
+        @test permutedims!(rev(StridedView(zeros(size(Xp)))), X, p) == Xp
+        for dims in ((1,), (2,), (1, 3), (1, 2, 3))
+            out = rev(StridedView(zeros(ntuple(i -> i in dims ? 1 : size(X, i), 3))))
+            @test Base.mapreducedim!(identity, +, out, X) ≈ sum(Array(X); dims)
+        end
+        @test sum(X) ≈ sum(B)
+    end
+    M, N = randn(70, 80), randn(80, 90)
+    C = rev(StridedView(zeros(70, 90)))
+    @test mul!(C, rev(StridedView(M)), StridedView(N)) ≈ reverse(M; dims = (1, 2)) * N
+
+    # blocking is only needed if some array visits cache lines again after the inner loops
+    nb(dims, allstrides) = Strided._needsblocking(dims, map(s -> 8 .* abs.(s), allstrides), Strided.BLOCKMEMORYSIZE)
+    @test !nb((1000, 1000), ((1, 1000), (1, 1024))) # strides increase along the loops
+    @test nb((1000, 1000), ((1, 1000), (1000, 1))) # transposed
+    @test nb((64, 64), ((1, 64), (64, 1))) # small, but strided reuse is always blocked
+    @test !nb((1000, 1000), ((1, 1000), (0, 1))) # broadcast along the inner loop
+    @test !nb((64, 64, 64), ((0, 1, 64), (1, 64, 4096))) # reduction, small reused output
+    @test nb((10^5, 64), ((1, 0), (1, 10^5))) # reduction, large reused output
+end
+
 @testset "error messages" begin
     function message(f)
         try
