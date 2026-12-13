@@ -433,20 +433,28 @@ end
 
 # calls `inner!` for the first dimension
 @inline _loops!(inner!::G, dims::Tuple{Int}, S::Tuple{Any}, I) where {G} = inner!(dims[1], S[1], I)
+# The loops test at the end, so that a dimension of size 1 costs only a comparison. Fusing
+# dimensions leaves such dimensions anywhere in the loop nest. All sizes are at least 1.
 @inline function _loops!(inner!::G, dims::Tuple, S::Tuple, I) where {G}
     s = last(S)
-    for _ in Base.OneTo(last(dims))
+    n = last(dims)
+    while true
         _loops!(inner!, Base.front(dims), Base.front(S), I)
+        n -= 1
+        n == 0 && break
         I = map(+, I, s)
     end
     return nothing
 end
 
+# Inner loops with unit strides are specialized such that they vectorize, which for maps
+# only pays off from this length.
+const MINUNITLENGTH = 8
+
 @inline function _kernelloops!(f::F, op::OP, arrays, dims, S, I) where {F, OP}
     if op !== nothing
         _loops!(@inline((n, s, I) -> _innerreduce!(f, op, arrays, n, s, I)), dims, S, I)
-    elseif all(isone, first(S))
-        # explicit unit strides vectorize better
+    elseif first(dims) >= MINUNITLENGTH && all(isone, first(S))
         _loops!(@inline((n, s, I) -> _innermap!(f, arrays, n, Val(1), I)), dims, S, I)
     else
         _loops!(@inline((n, s, I) -> _innermap!(f, arrays, n, s, I)), dims, S, I)
