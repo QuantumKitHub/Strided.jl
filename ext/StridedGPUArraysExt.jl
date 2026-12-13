@@ -157,8 +157,7 @@ end
 function Strided.getblasmatrix(A::GPUStridedView{T, 2}) where {T <: LinearAlgebra.BlasFloat}
     A2, CA = Strided._blasview(A)
     m, n = size(A2)
-    lda = max(stride(A2, 2), m, 1)
-    return view(GPUArrays.derive(T, parent(A2), (lda, n), A2.offset), 1:m, :), CA
+    return view(GPUArrays.derive(T, parent(A2), (stride(A2, 2), n), A2.offset), 1:m, :), CA
 end
 
 _applyblasop(M, c::Char) = c == 'N' ? M : c == 'T' ? transpose(M) : adjoint(M)
