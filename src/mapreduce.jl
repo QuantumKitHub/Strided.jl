@@ -447,17 +447,22 @@ end
     return nothing
 end
 
-# Inner loops with unit strides are specialized such that they vectorize, which for maps
-# only pays off from this length.
+# Inner loops with unit strides are specialized such that they vectorize, which only pays
+# off from this length.
 const MINUNITLENGTH = 8
 
 @inline function _kernelloops!(f::F, op::OP, arrays, dims, S, I) where {F, OP}
-    if op !== nothing
-        _loops!(@inline((n, s, I) -> _innerreduce!(f, op, arrays, n, s, I)), dims, S, I)
-    elseif first(dims) >= MINUNITLENGTH && all(isone, first(S))
-        _loops!(@inline((n, s, I) -> _innermap!(f, arrays, n, Val(1), I)), dims, S, I)
-    else
+    # decide on unit strides once, rather than for every inner loop
+    if first(dims) >= MINUNITLENGTH && all(isone, first(S))
+        if op === nothing
+            _loops!(@inline((n, s, I) -> _innermap!(f, arrays, n, Val(1), I)), dims, S, I)
+        else
+            _loops!(@inline((n, s, I) -> _innerreduce!(f, op, arrays, n, Val(1), I)), dims, S, I)
+        end
+    elseif op === nothing
         _loops!(@inline((n, s, I) -> _innermap!(f, arrays, n, s, I)), dims, S, I)
+    else
+        _loops!(@inline((n, s, I) -> _innerreduce!(f, op, arrays, n, s, I)), dims, S, I)
     end
     return nothing
 end
@@ -492,16 +497,18 @@ end
             end
         end
         @inbounds A1[ParentIndex(i1)] = a
-    elseif all(isone, s)
-        @simd for _ in Base.OneTo(n)
-            @inbounds A1[ParentIndex(I[1])] = op(A1[ParentIndex(I[1])], _apply_f(f, As, tail(I)))
-            I = _stepoffsets(I, Val(1))
-        end
     else
-        @simd for _ in Base.OneTo(n)
-            @inbounds A1[ParentIndex(I[1])] = op(A1[ParentIndex(I[1])], _apply_f(f, As, tail(I)))
-            I = _stepoffsets(I, s)
-        end
+        _innerupdate!(f, op, arrays, n, s, I)
+    end
+    return nothing
+end
+@inline _innerreduce!(f::F, op::OP, arrays, n::Int, s::Val{1}, I) where {F, OP} =
+    _innerupdate!(f, op, arrays, n, s, I)
+@inline function _innerupdate!(f::F, op::OP, arrays, n::Int, s, I) where {F, OP}
+    A1, As = arrays[1], tail(arrays)
+    @simd for _ in Base.OneTo(n)
+        @inbounds A1[ParentIndex(I[1])] = op(A1[ParentIndex(I[1])], _apply_f(f, As, tail(I)))
+        I = _stepoffsets(I, s)
     end
     return nothing
 end
