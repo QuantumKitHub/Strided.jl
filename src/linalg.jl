@@ -149,50 +149,62 @@ function blas_mul!(
         C::StridedView{T, 2}, A::StridedView{T, 2}, B::StridedView{T, 2},
         α::Number, β::Number
     ) where {T <: LinearAlgebra.BlasFloat}
-    m, n = size(C)
-    (m == size(A, 1) && n == size(B, 2) && size(A, 2) == size(B, 1)) ||
+    (size(C, 1) == size(A, 1) && size(C, 2) == size(B, 2) && size(A, 2) == size(B, 1)) ||
         _throw_mul_dimensionmismatch(size(C), size(A), size(B))
     nthreads = use_threaded_mul() ? get_num_threads() : 1
+    return _blas_mul!(C, A, B, convert(T, α), convert(T, β), nthreads)
+end
+
+function _blas_mul!(C::StridedView{T, 2}, A, B, α::T, β::T, nthreads) where {T}
+    m, n = size(C)
+    nthreads == 1 || m * n < 1024 || return _threaded_blas_mul!(C, A, B, α, β, nthreads)
     A2, CA = getblasmatrix(A)
     B2, CB = getblasmatrix(B)
     C2, _ = getblasmatrix(C) # `_mul!` guarantees `C.op == identity` and a BLAS layout
-    _threaded_blas_mul!(C2, A2, CA, B2, CB, convert(T, α), convert(T, β), nthreads)
+    _gemm!(CA, CB, α, A2, B2, β, C2)
     return C
 end
 
-_split_row(A, m) = (A[1:m, :], A[(m + 1):end, :])
-_split_col(A, m) = (A[:, 1:m], A[:, (m + 1):end])
-
-function _threaded_blas_mul!(
-        C::StridedView{T, 2},
-        A::StridedView{T, 2}, CA,
-        B::StridedView{T, 2}, CB,
-        α::Number, β::Number,
-        nthreads
-    ) where {T <: LinearAlgebra.BlasFloat}
+function _threaded_blas_mul!(C, A, B, α, β, nthreads)
     m, n = size(C)
-    if nthreads == 1 || m * n < 1024
-        LinearAlgebra.BLAS.gemm!(CA, CB, α, A, B, β, C)
-        return C
-    end
-
     if m > n
         m2 = round(Int, m / 16) * 8
-        Chead, Ctail = _split_row(C, m2)
-        Ahead, Atail = CA == 'N' ? _split_row(A, m2) : _split_col(A, m2)
+        Chead, Ctail = C[1:m2, :], C[(m2 + 1):end, :]
+        Ahead, Atail = A[1:m2, :], A[(m2 + 1):end, :]
         Bhead = Btail = B
     else
         n2 = round(Int, n / 16) * 8
-        Chead, Ctail = _split_col(C, n2)
+        Chead, Ctail = C[:, 1:n2], C[:, (n2 + 1):end]
+        Bhead, Btail = B[:, 1:n2], B[:, (n2 + 1):end]
         Ahead = Atail = A
-        Bhead, Btail = CB == 'N' ? _split_col(B, n2) : _split_row(B, n2)
     end
     nthreads1 = nthreads >> 1
-    nthreads2 = nthreads - nthreads1
-    t = Threads.@spawn _threaded_blas_mul!($Chead, $Ahead, CA, $Bhead, CB, α, β, nthreads1)
-    _threaded_blas_mul!(Ctail, Atail, CA, Btail, CB, α, β, nthreads2)
+    t = Threads.@spawn _blas_mul!($Chead, $Ahead, $Bhead, α, β, nthreads1)
+    _blas_mul!(Ctail, Atail, Btail, α, β, nthreads - nthreads1)
     wait(t)
     return C
+end
+
+# `BLAS.gemm!` without its argument checks, for matrices with a BLAS layout (see `_blaslayout`)
+for (gemm, T) in ((:dgemm_, Float64), (:sgemm_, Float32), (:zgemm_, ComplexF64), (:cgemm_, ComplexF32))
+    @eval @inline function _gemm!(
+            tA::Char, tB::Char, α::$T, A::StridedView{$T, 2}, B::StridedView{$T, 2},
+            β::$T, C::StridedView{$T, 2}
+        )
+        m, n = size(C)
+        k = tA == 'N' ? size(A, 2) : size(A, 1)
+        GC.@preserve A B C ccall(
+            (BLAS.@blasfunc($gemm), BLAS.libblastrampoline), Cvoid,
+            (
+                Ref{UInt8}, Ref{UInt8}, Ref{BLAS.BlasInt}, Ref{BLAS.BlasInt}, Ref{BLAS.BlasInt},
+                Ref{$T}, Ptr{$T}, Ref{BLAS.BlasInt}, Ptr{$T}, Ref{BLAS.BlasInt},
+                Ref{$T}, Ptr{$T}, Ref{BLAS.BlasInt}, Clong, Clong,
+            ),
+            tA, tB, m, n, k, α, pointer(A), stride(A, 2), pointer(B), stride(B, 2),
+            β, pointer(C), stride(C, 2), 1, 1
+        )
+        return C
+    end
 end
 
 # This implementation is faster than LinearAlgebra.generic_matmatmul
