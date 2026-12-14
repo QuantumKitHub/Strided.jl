@@ -449,11 +449,11 @@ end
 
 # Inner loops with unit strides are specialized such that they vectorize, which only pays
 # off from this length.
-const MINUNITLENGTH = 8
+const MIN_UNIT_LENGTH = 8
 
 @inline function _kernelloops!(f::F, op::OP, arrays, dims, S, I) where {F, OP}
     # decide on unit strides once, rather than for every inner loop
-    if first(dims) >= MINUNITLENGTH && all(isone, first(S))
+    if first(dims) >= MIN_UNIT_LENGTH && all(isone, first(S))
         if op === nothing
             _loops!(@inline((n, s, I) -> _innermap!(f, arrays, n, Val(1), I)), dims, S, I)
         else
