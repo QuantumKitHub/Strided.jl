@@ -433,23 +433,36 @@ end
 
 # calls `inner!` for the first dimension
 @inline _loops!(inner!::G, dims::Tuple{Int}, S::Tuple{Any}, I) where {G} = inner!(dims[1], S[1], I)
+# The loops test at the end, so that a dimension of size 1 costs only a comparison. Fusing
+# dimensions leaves such dimensions anywhere in the loop nest. All sizes are at least 1.
 @inline function _loops!(inner!::G, dims::Tuple, S::Tuple, I) where {G}
     s = last(S)
-    for _ in Base.OneTo(last(dims))
+    n = last(dims)
+    while true
         _loops!(inner!, Base.front(dims), Base.front(S), I)
+        n -= 1
+        n == 0 && break
         I = map(+, I, s)
     end
     return nothing
 end
 
+# Inner loops with unit strides are specialized such that they vectorize, which only pays
+# off from this length.
+const MIN_UNIT_LENGTH = 8
+
 @inline function _kernelloops!(f::F, op::OP, arrays, dims, S, I) where {F, OP}
-    if op !== nothing
-        _loops!(@inline((n, s, I) -> _innerreduce!(f, op, arrays, n, s, I)), dims, S, I)
-    elseif all(isone, first(S))
-        # explicit unit strides vectorize better
-        _loops!(@inline((n, s, I) -> _innermap!(f, arrays, n, Val(1), I)), dims, S, I)
-    else
+    # decide on unit strides once, rather than for every inner loop
+    if first(dims) >= MIN_UNIT_LENGTH && all(isone, first(S))
+        if op === nothing
+            _loops!(@inline((n, s, I) -> _innermap!(f, arrays, n, Val(1), I)), dims, S, I)
+        else
+            _loops!(@inline((n, s, I) -> _innerreduce!(f, op, arrays, n, Val(1), I)), dims, S, I)
+        end
+    elseif op === nothing
         _loops!(@inline((n, s, I) -> _innermap!(f, arrays, n, s, I)), dims, S, I)
+    else
+        _loops!(@inline((n, s, I) -> _innerreduce!(f, op, arrays, n, s, I)), dims, S, I)
     end
     return nothing
 end
@@ -484,16 +497,18 @@ end
             end
         end
         @inbounds A1[ParentIndex(i1)] = a
-    elseif all(isone, s)
-        @simd for _ in Base.OneTo(n)
-            @inbounds A1[ParentIndex(I[1])] = op(A1[ParentIndex(I[1])], _apply_f(f, As, tail(I)))
-            I = _stepoffsets(I, Val(1))
-        end
     else
-        @simd for _ in Base.OneTo(n)
-            @inbounds A1[ParentIndex(I[1])] = op(A1[ParentIndex(I[1])], _apply_f(f, As, tail(I)))
-            I = _stepoffsets(I, s)
-        end
+        _innerupdate!(f, op, arrays, n, s, I)
+    end
+    return nothing
+end
+@inline _innerreduce!(f::F, op::OP, arrays, n::Int, s::Val{1}, I) where {F, OP} =
+    _innerupdate!(f, op, arrays, n, s, I)
+@inline function _innerupdate!(f::F, op::OP, arrays, n::Int, s, I) where {F, OP}
+    A1, As = arrays[1], tail(arrays)
+    @simd for _ in Base.OneTo(n)
+        @inbounds A1[ParentIndex(I[1])] = op(A1[ParentIndex(I[1])], _apply_f(f, As, tail(I)))
+        I = _stepoffsets(I, s)
     end
     return nothing
 end
