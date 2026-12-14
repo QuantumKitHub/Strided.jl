@@ -553,6 +553,26 @@ end
     @test copy!(C, transpose(StridedView(A))) == transpose(A)
 end
 
+@testset "unit-stride loops with overlapping arrays" begin
+    for n in (8, 64, 1000)
+        # partial overlap: must match the sequential loop
+        x = rand(n)
+        y = copy(x)
+        for i in 2:n
+            y[i] = 2 * y[i - 1]
+        end
+        X = StridedView(x)
+        map!(z -> 2 * z, sview(X, 2:n), sview(X, 1:(n - 1)))
+        @test x == y
+        # full overlap
+        x = rand(n)
+        y = 2 .* x
+        X = StridedView(x)
+        map!(z -> 2 * z, X, X)
+        @test x == y
+    end
+end
+
 @testset "blocked kernel with initop and negative output strides" begin
     # the planner does not split these dimensions for inputs of this size, so call the
     # blocked kernel directly with small blocks; every block of the output must be
