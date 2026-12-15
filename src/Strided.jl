@@ -60,6 +60,9 @@ end
 @noinline function _throw_broadcast_dimensionmismatch(dstsize::Dims, srcsize::Dims)
     throw(DimensionMismatch(lazy"array of size $srcsize can not be broadcast to destination of size $dstsize"))
 end
+@noinline function _throw_overlap()
+    throw(ArgumentError("an input shares memory with the output, but not at the same indices"))
+end
 @noinline function _throw_mul_dimensionmismatch(szC::Dims, szA::Dims, szB::Dims)
     throw(DimensionMismatch(lazy"incompatible sizes for `mul!(C, A, B)`: C has size $szC, A has size $szA, B has size $szB"))
 end

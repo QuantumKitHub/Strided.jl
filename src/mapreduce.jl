@@ -75,6 +75,7 @@ function Base.map!(
 
     any(isequal(0), dims) && return b # don't do anything
 
+    _checkoverlap((b, a1, A...))
     _mapreduce_order!(f, nothing, nothing, (b, a1, A...))
 
     return b
@@ -122,7 +123,9 @@ function _mapreducedim!(
             map!(initop, arrays[1], arrays[1])
         end
     else
-        _mapreduce_order!(f, op, initop, promoteshape(dims, arrays...))
+        arrays′ = promoteshape(dims, arrays...)
+        _checkoverlap(arrays′)
+        _mapreduce_order!(f, op, initop, arrays′)
     end
     return arrays[1]
 end
@@ -232,8 +235,35 @@ const MAXNAIVELENGTH = 1 << 12
     return true
 end
 
+# Throws if an input shares memory with the output `arrays[1]`, other than at the same indices.
+# The result would then depend on the order of the loops, which is not defined.
+@inline function _checkoverlap(arrays)
+    A1 = arrays[1]
+    if any(map(A -> _overlaps(A1, A), tail(arrays)))
+        _throw_overlap()
+    end
+    return nothing
+end
+function _overlaps(A1::StridedView, A::StridedView)
+    if parent(A1) !== parent(A)
+        # offsets cannot be compared; callers have returned for empty arrays
+        return Base.mightalias(parent(A1), parent(A))
+    elseif offset(A1) == offset(A) && strides(A1) == strides(A)
+        return false
+    else
+        lo1, hi1 = _offsetrange(A1)
+        lo, hi = _offsetrange(A)
+        return lo <= hi1 && lo1 <= hi
+    end
+end
+function _offsetrange(A::StridedView)
+    steps = map((d, s) -> (d - 1) * s, size(A), strides(A))
+    return offset(A) + sum(min.(steps, 0); init = 0), offset(A) + sum(max.(steps, 0); init = 0)
+end
+
 # Pipeline entry point. All arrays are expected to have the same size, with broadcast and
-# reduction dimensions encoded as zero strides (see `promoteshape`).
+# reduction dimensions encoded as zero strides (see `promoteshape`), and not to overlap (see
+# `_checkoverlap`).
 @inline function _mapreduce_order!(
         f::F, op::OP, initop::I, arrays::Tuple{Vararg{StridedView}}
     ) where {F, OP, I}
@@ -450,13 +480,9 @@ end
 # unit-stride inner loops are vectorized, which pays off from about this length
 const MIN_UNIT_LENGTH = 4
 
-# no input shares memory with `A1`, except `A1` itself, so iterations are independent
-@inline _isindependent(A1, As) = all(A -> A === A1 || !Base.mightalias(A1, A), As)
-
 @inline function _kernelloops!(f::F, op::OP, arrays, dims, S, I) where {F, OP}
     # decide on unit strides once, rather than for every inner loop
-    if first(dims) >= MIN_UNIT_LENGTH && all(isone, first(S)) &&
-            _isindependent(first(arrays), tail(arrays))
+    if first(dims) >= MIN_UNIT_LENGTH && all(isone, first(S))
         if op === nothing
             _loops!(@inline((n, s, I) -> _innermap!(f, arrays, n, Val(1), I)), dims, S, I)
         else
@@ -482,7 +508,7 @@ end
     end
     return nothing
 end
-# only used if `_isindependent`; like `@simd`, assumes `f` does not depend on the iteration order
+# iterations are independent, since the arrays do not overlap (see `_checkoverlap`)
 @inline function _innermap!(f::F, arrays, n::Int, s::Val{1}, I) where {F}
     A1, As = arrays[1], tail(arrays)
     @simd ivdep for _ in Base.OneTo(n)
@@ -524,7 +550,6 @@ end
     end
     return nothing
 end
-# only used if `_isindependent`
 @inline function _innerupdate!(f::F, op::OP, arrays, n::Int, s::Val{1}, I) where {F, OP}
     A1, As = arrays[1], tail(arrays)
     @simd ivdep for _ in Base.OneTo(n)

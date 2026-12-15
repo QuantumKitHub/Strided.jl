@@ -52,6 +52,7 @@ Base.dotview(a::StridedView{<:Any, N}, I::Vararg{SliceIndex, N}) where {N} = get
     # promote StridedView to have same size, by giving artificial zero strides
     stridedargs = promoteshape(dims, capturestridedargs(bc)...)
     c = make_capture(bc)
+    _checkoverlap((dest, stridedargs...))
     _mapreduce_order!(c, nothing, nothing, (dest, stridedargs...))
     return dest
 end

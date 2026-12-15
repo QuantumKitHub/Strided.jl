@@ -553,24 +553,12 @@ end
     @test copy!(C, transpose(StridedView(A))) == transpose(A)
 end
 
-@testset "unit-stride loops with overlapping arrays" begin
-    for n in (8, 64, 1000)
-        # partial overlap: must match the sequential loop
-        x = rand(n)
-        y = copy(x)
-        for i in 2:n
-            y[i] = 2 * y[i - 1]
-        end
-        X = StridedView(x)
-        map!(z -> 2 * z, sview(X, 2:n), sview(X, 1:(n - 1)))
-        @test x == y
-        # full overlap
-        x = rand(n)
-        y = 2 .* x
-        X = StridedView(x)
-        map!(z -> 2 * z, X, X)
-        @test x == y
-    end
+@testset "overlapping arrays" begin
+    X = StridedView(rand(16))
+    @test_throws ArgumentError map!(z -> 2 * z, X[2:16], X[1:15])
+    @test_throws ArgumentError X[2:16] .= 2 .* X[1:15]
+    @test_throws ArgumentError copy!(sreshape(X, 4, 4), transpose(sreshape(X, 4, 4)))
+    @test copy!(X[1:8], X[9:16]) == X[9:16]
 end
 
 @testset "blocked kernel with initop and negative output strides" begin
