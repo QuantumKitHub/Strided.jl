@@ -553,6 +553,14 @@ end
     @test copy!(C, transpose(StridedView(A))) == transpose(A)
 end
 
+@testset "overlapping arrays" begin
+    X = StridedView(rand(16))
+    @test_throws ArgumentError map!(z -> 2 * z, X[2:16], X[1:15])
+    @test_throws ArgumentError X[2:16] .= 2 .* X[1:15]
+    @test_throws ArgumentError copy!(sreshape(X, 4, 4), transpose(sreshape(X, 4, 4)))
+    @test copy!(X[1:8], X[9:16]) == X[9:16]
+end
+
 @testset "blocked kernel with initop and negative output strides" begin
     # the planner does not split these dimensions for inputs of this size, so call the
     # blocked kernel directly with small blocks; every block of the output must be
