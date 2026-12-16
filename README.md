@@ -176,6 +176,12 @@ involved have strides which are not monotonously increasing, e.g. if `transpose`
 or `permutedims` has been applied. The fact that the latter also acts lazily (whereas it
 creates a copy of the data in Julia base) can potentially provide a further speedup.
 
+The order in which the elements are visited is not defined, and the loops may be vectorized
+or multithreaded. An input that shares memory with the output therefore gives undefined
+results, unless it accesses the same elements at the same indices, as in `x .= 2 .* x`.
+Inputs and outputs that share a parent array but no elements, such as the even and odd
+elements of a vector, are fine.
+
 ## The `@strided` macro annotation
 Rather than manually wrapping every array in a `StridedView`, there is the macro annotation
 `@strided some_expression`, which will wrap all `DenseArray`s appearing in `some_expression`

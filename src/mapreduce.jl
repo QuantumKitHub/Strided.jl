@@ -75,7 +75,6 @@ function Base.map!(
 
     any(isequal(0), dims) && return b # don't do anything
 
-    _checkoverlap((b, a1, A...))
     _mapreduce_order!(f, nothing, nothing, (b, a1, A...))
 
     return b
@@ -124,7 +123,6 @@ function _mapreducedim!(
         end
     else
         arrays′ = promoteshape(dims, arrays...)
-        _checkoverlap(arrays′)
         _mapreduce_order!(f, op, initop, arrays′)
     end
     return arrays[1]
@@ -235,35 +233,8 @@ const MAXNAIVELENGTH = 1 << 12
     return true
 end
 
-# Throws if an input shares memory with the output `arrays[1]`, other than at the same indices.
-# The result would then depend on the order of the loops, which is not defined.
-@inline function _checkoverlap(arrays)
-    A1 = arrays[1]
-    if any(map(A -> _overlaps(A1, A), tail(arrays)))
-        _throw_overlap()
-    end
-    return nothing
-end
-function _overlaps(A1::StridedView, A::StridedView)
-    if parent(A1) !== parent(A)
-        # offsets cannot be compared; callers have returned for empty arrays
-        return Base.mightalias(parent(A1), parent(A))
-    elseif offset(A1) == offset(A) && strides(A1) == strides(A)
-        return false
-    else
-        lo1, hi1 = _offsetrange(A1)
-        lo, hi = _offsetrange(A)
-        return lo <= hi1 && lo1 <= hi
-    end
-end
-function _offsetrange(A::StridedView)
-    steps = map((d, s) -> (d - 1) * s, size(A), strides(A))
-    return offset(A) + sum(min.(steps, 0); init = 0), offset(A) + sum(max.(steps, 0); init = 0)
-end
-
 # Pipeline entry point. All arrays are expected to have the same size, with broadcast and
-# reduction dimensions encoded as zero strides (see `promoteshape`), and not to overlap (see
-# `_checkoverlap`).
+# reduction dimensions encoded as zero strides (see `promoteshape`).
 @inline function _mapreduce_order!(
         f::F, op::OP, initop::I, arrays::Tuple{Vararg{StridedView}}
     ) where {F, OP, I}
@@ -508,7 +479,8 @@ end
     end
     return nothing
 end
-# iterations are independent, since the arrays do not overlap (see `_checkoverlap`)
+# iterations are assumed to be independent: inputs that share memory with the output, other
+# than at the same indices, give undefined results
 @inline function _innermap!(f::F, arrays, n::Int, s::Val{1}, I) where {F}
     A1, As = arrays[1], tail(arrays)
     @simd ivdep for _ in Base.OneTo(n)
