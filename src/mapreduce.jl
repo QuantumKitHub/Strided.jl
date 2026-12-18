@@ -434,9 +434,19 @@ end
 
 # calls `inner!` for the first dimension
 @inline _loops!(inner!::G, dims::Tuple{Int}, S::Tuple{Any}, I) where {G} = inner!(dims[1], S[1], I)
+# Only the innermost MAX_INLINED_LOOPS loops are inlined into a single function. Inlining the
+# whole nest makes compile time explode for high-order arrays (it hangs in LLVM on Julia 1.10).
+const MAX_INLINED_LOOPS = 6
+@inline function _loops!(inner!::G, dims::Tuple, S::Tuple, I) where {G}
+    return _loops!(inner!, dims, S, I, Val(length(dims) > MAX_INLINED_LOOPS))
+end
+@inline _loops!(inner!::G, dims::Tuple, S::Tuple, I, ::Val{false}) where {G} =
+    _loopsouter!(inner!, dims, S, I)
+@noinline _loops!(inner!::G, dims::Tuple, S::Tuple, I, ::Val{true}) where {G} =
+    _loopsouter!(inner!, dims, S, I)
 # The loops test at the end, so that a dimension of size 1 costs only a comparison. Fusing
 # dimensions leaves such dimensions anywhere in the loop nest. All sizes are at least 1.
-@inline function _loops!(inner!::G, dims::Tuple, S::Tuple, I) where {G}
+@inline function _loopsouter!(inner!::G, dims::Tuple, S::Tuple, I) where {G}
     s = last(S)
     n = last(dims)
     while true
