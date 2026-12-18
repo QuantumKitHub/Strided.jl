@@ -69,6 +69,7 @@ end
 
 include("linalg.jl")
 include("mapreduce.jl")
+include("mapplan.jl")
 include("broadcast.jl")
 include("macros.jl")
 include("convert.jl")

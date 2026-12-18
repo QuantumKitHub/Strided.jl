@@ -19,6 +19,7 @@ if !is_buildkite
 
     println("Running tests single-threaded:")
     Strided.disable_threads()
+    include("mapplan.jl")
     include("othertests.jl")
     include("blasmultests.jl")
 

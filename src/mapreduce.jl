@@ -128,111 +128,6 @@ function _mapreducedim!(
     return arrays[1]
 end
 
-# Fuse dimensions if possible: merge a dimension into the preceding one when the two are contiguous in *every* array.
-# Returns the new sizes and strides.
-# The stride of a size 1 dimension does not affect the iteration, so size 1 dimensions always merge into the preceding dimension, and their strides are never used.
-_fusedims(dims::Tuple{}, allstrides::Tuple) = dims, allstrides
-@inline function _fusedims(dims::NTuple{N, Int}, allstrides::Tuple) where {N}
-    merges = (
-        false,
-        _mergeflags(tail(dims), map(tail, allstrides), dims[1] > 1, dims[1], map(first, allstrides))...,
-    )
-    fdims = first(_fusescan(dims, merges))
-    fstrides = map(s -> setindex(s, _leadingstride(dims, s, s[1]), 1), allstrides)
-    return fdims, fstrides
-end
-# `seen`: whether a dimension of size > 1 precedes; `d` and `ps`: size and strides of the last one
-_mergeflags(::Tuple{}, ::Tuple, seen::Bool, d::Int, ps::Tuple) = ()
-@inline function _mergeflags(dims::Tuple, allstrides::Tuple, seen::Bool, d::Int, ps::Tuple)
-    di = dims[1]
-    si = map(first, allstrides)
-    single = di == 1
-    m = single | !seen | _allcontiguous(si, d, ps)
-    rest = _mergeflags(
-        tail(dims), map(tail, allstrides), seen | !single, ifelse(single, d, di),
-        map((p, s) -> ifelse(single, p, s), ps, si)
-    )
-    return (m, rest...)
-end
-_allcontiguous(::Tuple{}, d::Int, ::Tuple{}) = true
-@inline function _allcontiguous(s::Tuple, d::Int, ps::Tuple)
-    return (s[1] == d * ps[1]) & _allcontiguous(tail(s), d, tail(ps))
-end
-_fusescan(::Tuple{}, ::Tuple{}) = ((), 1)
-@inline function _fusescan(dims::Tuple, merges::Tuple)
-    rest, carry = _fusescan(tail(dims), tail(merges))
-    d = dims[1] * carry
-    return (ifelse(merges[1], 1, d), rest...), ifelse(merges[1], d, 1)
-end
-# stride of the first dimension of size > 1, or `s1` if there is none
-_leadingstride(::Tuple{}, ::Tuple{}, s1::Int) = s1
-@inline function _leadingstride(dims::Tuple, strides::Tuple, s1::Int)
-    return ifelse(dims[1] > 1, strides[1], _leadingstride(tail(dims), tail(strides), s1))
-end
-
-# Fusing only changes sizes, so surviving dimensions retain their importance
-# order. The second permutation only moves singleton dimensions to the back.
-function order_and_fuse_dims(dims::Dims, allstrides::Tuple)
-    stride_orders = map(indexorder, allstrides)
-    loop_order = TupleTools.sortperm(_importance(dims, stride_orders); rev = true)
-    ordered_dims = TupleTools.getindices(dims, loop_order)
-    ordered_strides = map(s -> TupleTools.getindices(s, loop_order), allstrides)
-
-    fused_dims, fused_strides = _fusedims(ordered_dims, ordered_strides)
-    active_order = TupleTools.sortperm(map(d -> Int(d > 1), fused_dims); rev = true)
-    return TupleTools.getindices(fused_dims, active_order),
-        map(s -> TupleTools.getindices(s, active_order), fused_strides)
-end
-function order_and_fuse_dims(arrays::Tuple{Vararg{StridedView}})
-    dims, allstrides = order_and_fuse_dims(size(arrays[1]), map(strides, arrays))
-    return map((a, s) -> unsafe_stridedview(a, dims, s), arrays, allstrides)
-end
-
-@inline function _flipnegative(arrays::Tuple{StridedView{<:Any, N}, Vararg{StridedView{<:Any, N}}}) where {N}
-    dims = size(arrays[1])
-    allstrides = map(strides, arrays)
-    flips = ntuple(i -> _firstnonzero(map(s -> @inbounds(s[i]), allstrides)) < 0, Val(N))
-    any(flips) || return arrays
-    flipped = map(arrays, allstrides) do a, s
-        flippedstrides = map((f, si) -> ifelse(f, -si, si), flips, s)
-        shift = sum(map((f, d, si) -> ifelse(f, (d - 1) * si, 0), flips, dims, s))
-        return unsafe_stridedview(a, dims, flippedstrides, offset(a) + shift)
-    end
-    return order_and_fuse_dims(flipped)
-end
-_firstnonzero(::Tuple{}) = 0
-_firstnonzero(s::Tuple) = iszero(s[1]) ? _firstnonzero(tail(s)) : s[1]
-
-# Each stride rank gets enough bits to hold all array votes without carries.
-# The output array gets two votes; each input gets one.
-function _importance(dims::NTuple{N, Int}, stride_orders::NTuple{M, NTuple{N, Int}}) where {N, M}
-    bits_per_rank = 8 * sizeof(Int) - leading_zeros(M + 1) # ceil(Int, log2(M + 2))
-    importance = 2 .* (1 .<< (bits_per_rank .* (N .- stride_orders[1])))
-    for k in 2:M
-        importance = importance .+ (1 .<< (bits_per_rank .* (N .- stride_orders[k])))
-    end
-    return importance .* (dims .> 1)
-end
-
-# Per-dimension cost: twice the smallest nonzero absolute stride, or 1 if all strides are zero.
-_computecosts(strides) = map(s -> ifelse(s == typemax(Int), 1, s << 1), map(_minabsstride, strides...))
-_minabsstride(s::Int...) = minimum(x -> ifelse(iszero(x), typemax(Int), abs(x)), s)
-
-# Inputs with at most this many elements skip the blocking and the threading: at these sizes
-# everything is cache resident, and the fixed cost of planning outweighs what it saves.
-const MAXNAIVELENGTH = 1 << 12
-
-# Check if traversal is "dense": smallest stride goes first, ignoring size 1 and reduction dimensinos.
-@inline function _smallestfirst(dims::Dims, strides::Dims)
-    s1 = abs(strides[1])
-    iszero(s1) && return false
-    for i in 2:length(dims)
-        si = abs(strides[i])
-        (dims[i] > 1 && !iszero(si) && si < s1) && return false
-    end
-    return true
-end
-
 # Pipeline entry point. All arrays are expected to have the same size, with broadcast and
 # reduction dimensions encoded as zero strides (see `promoteshape`).
 @inline function _mapreduce_order!(
@@ -241,25 +136,38 @@ end
     dims = size(arrays[1])
     len = prod(dims) # callers handle empty arrays
     # A single element needs no layout planning, regardless of the number of axes.
-    len == 1 && return _mapreduce_scalar!(f, op, initop, arrays)
+    len == 1 && return _mapreduce_scalar!(f, op, initop, arrays, map(offset, arrays))
     if len <= MAXNAIVELENGTH
-        fdims, fstrides = _fusedims(dims, map(strides, arrays))
-        fused = if any(s -> _smallestfirst(fdims, s), fstrides)
-            map((a, s) -> unsafe_stridedview(a, fdims, s), arrays, fstrides)
-        else
-            order_and_fuse_dims(arrays)
-        end
-        # a single call site, so that the inlined kernel is not duplicated
-        return _mapreduce_kernel!(f, op, initop, nothing, fused)
+        plan = _small_plan(dims, map(strides, arrays))
+        return _execute_small!(f, op, initop, plan, map(_operand, arrays), map(offset, arrays))
     end
-    return _mapreduce_block!(f, op, initop, order_and_fuse_dims(arrays))
+    plan = _blocked_plan(dims, map(strides, arrays), map(_elsize, arrays))
+    return _execute_blocked!(f, op, initop, plan, map(_operand, arrays), map(offset, arrays))
+end
+
+# A plain parent uses linear indices. A lazy view interprets the same index
+# through its element operation, including any reinterpretation on load/store.
+@inline _operand(a::StridedView) = a.op === identity && eltype(a) === eltype(parent(a)) ? parent(a) : a
+@inline _parentindex(::DenseArray, i) = i
+@inline _parentindex(::StridedView, i) = ParentIndex(i)
+
+@inline function _execute!(f::F, op::O, initop::I, plan, arrays, offsets, len) where {F, O, I}
+    len == 1 && return _mapreduce_scalar!(f, op, initop, arrays, offsets)
+    len > MAXNAIVELENGTH && return _execute_blocked!(f, op, initop, plan, arrays, offsets)
+    return _execute_small!(f, op, initop, plan, arrays, offsets)
+end
+
+@inline function _execute_small!(f::F, op::O, initop::I, plan, arrays, offsets) where {F, O, I}
+    indices = map(i -> i + 1, offsets)
+    initop === nothing || _initloops!(initop, first(arrays), plan.dims, map(first, plan.steps), first(indices))
+    return _kernelloops!(f, op, arrays, plan.dims, plan.steps, indices)
 end
 
 # Single-element fast path: bypass the kernel
-function _mapreduce_scalar!(f::F, op::OP, initop::I, arrays) where {F, OP, I}
+function _mapreduce_scalar!(f::F, op::OP, initop::I, arrays, offsets) where {F, OP, I}
     out = arrays[1]
-    iout = ParentIndex(offset(out) + 1)
-    v = f(map(a -> a[ParentIndex(offset(a) + 1)], Base.tail(arrays))...)
+    iout = _parentindex(out, first(offsets) + 1)
+    v = f(map((a, i) -> a[_parentindex(a, i + 1)], tail(arrays), tail(offsets))...)
     if op === nothing
         out[iout] = v
     else
@@ -270,53 +178,34 @@ function _mapreduce_scalar!(f::F, op::OP, initop::I, arrays) where {F, OP, I}
 end
 
 const MINTHREADLENGTH = 1 << 15 # minimal length before any kind of threading is applied
-function _mapreduce_block!(f::F, op::OP, initop::I, arrays) where {F, OP, I}
-    arrays = _flipnegative(arrays)
-    dims = size(arrays[1])
-    allstrides = map(strides, arrays)
-    costs = _computecosts(allstrides)
-    bytestrides = map((array, stride) -> sizeof(eltype(array)) .* abs.(stride), arrays, allstrides)
-    memoryregion = totalmemoryregion(dims, bytestrides)
-    # No blocking if the footprint fits or no cache lines are reused.
-    if memoryregion <= BLOCKMEMORYSIZE || !_needsblocking(dims, bytestrides, BLOCKMEMORYSIZE)
-        blocks = dims # a single block; `nothing` would compile a second kernel
-    else
-        strideorders = map(indexorder, allstrides)
-        blocks = _computeblocks(dims, costs, bytestrides, strideorders, BLOCKMEMORYSIZE, memoryregion)
+function _execute_blocked!(f::F, op::O, initop::I, plan, arrays, offsets) where {F, O, I}
+    dims, steps = plan.dims, plan.steps
+    indices = map((i, shift) -> i + shift + 1, offsets, plan.shifts)
+    nt = get_num_threads()
+    if nt == 1 || prod(dims) <= MINTHREADLENGTH
+        return _blockloops!(f, op, initop, arrays, dims, plan.blocks, steps, indices, true, (), steps)
     end
 
-    if get_num_threads() == 1 || prod(dims) <= MINTHREADLENGTH
-        _mapreduce_kernel!(f, op, initop, blocks, arrays)
-    elseif op !== nothing && _length(dims, allstrides[1]) == 1 # complete reduction
-        out = arrays[1]
+    costs = map(s -> _stridecost(s...), steps)
+    if op !== nothing && _length(dims, map(first, steps)) == 1 # complete reduction
+        out = first(arrays)
         T = eltype(out)
-        spacing = isbitstype(T) ? max(1, div(64, sizeof(T))) : 1 # to avoid false sharing
-        threadedout = similar(out, spacing * get_num_threads())
-        iout = ParentIndex(offset(out) + 1)
+        spacing = isbitstype(T) ? max(1, div(64, sizeof(T))) : 1
+        threadedout = similar(out, spacing * nt)
+        iout = _parentindex(out, first(indices))
         a = out[iout]
-        if initop !== nothing
-            a = initop(a)
-        end
+        initop === nothing || (a = initop(a))
         _init_reduction!(threadedout, f, op, a)
-
-        # all strides of the output are zero, so the partial results only differ by offset
-        newarrays = (unsafe_stridedview(threadedout, dims, allstrides[1]), Base.tail(arrays)...)
-        _mapreduce_threaded!(
-            f, op, nothing, blocks, costs, newarrays, get_num_threads(), spacing, 1
-        )
-
-        for i in 1:get_num_threads()
+        partials = (threadedout, tail(arrays)...)
+        _mapreduce_threaded!(f, op, nothing, plan, costs, partials, dims, (1, tail(indices)...), nt, spacing)
+        for i in 1:nt
             a = op(a, threadedout[(i - 1) * spacing + 1])
         end
         out[iout] = a
     else
-        costs = costs .* .!(iszero.(allstrides[1]))
-        # make cost of dimensions with zero stride in output array (reduction dimensions),
-        # so that they are not divided in threading (which would lead to race conditions)
-
-        _mapreduce_threaded!(
-            f, op, initop, blocks, costs, arrays, get_num_threads(), 0, 1
-        )
+        # Never split a reduction axis across tasks writing the same output.
+        costs = costs .* .!(iszero.(map(first, steps)))
+        _mapreduce_threaded!(f, op, initop, plan, costs, arrays, dims, indices, nt, 0)
     end
     return nothing
 end
@@ -331,75 +220,26 @@ function _init_reduction!(out, f, op, a)
     return op(a, a) == a ? fill!(out, a) : _throw_unknown_neutral_element(op)
 end
 
-# nthreads: number of threads spacing: extra addition to offset of array 1, to account for
-# reduction
+# Tasks share the plan. Split the iteration range and advance only the starting
+# indices. For complete reductions, spacing separates adjacent partial results.
 function _mapreduce_threaded!(
-        f::F, op::OP, initop::I, blocks, costs, arrays, nthreads, spacing, taskindex
-    ) where {F, OP, I}
-    dims = size(arrays[1])
-    if nthreads == 1 || prod(dims) <= MINTHREADLENGTH
-        return _mapreduce_kernel!(f, op, initop, blocks, _shiftoutput(arrays, spacing, taskindex))
-    end
-    # may cut through a block, so that unblocked plans can be split too
+        f::F, op::O, initop::I, plan, costs, arrays, dims, indices, nt, spacing
+    ) where {F, O, I}
     work = (dims .- 1) .* costs
     i = _lastargmax(work)
-    # only partial reductions, once all output dimensions are split to size 1
-    iszero(work[i]) && return _mapreduce_kernel!(f, op, initop, blocks, _shiftoutput(arrays, spacing, taskindex))
-    di = dims[i]
-    ndi = di >> 1
-    nnthreads = nthreads >> 1
-    arrays1 = map(a -> unsafe_stridedview(a, setindex(size(a), ndi, i), strides(a)), arrays)
-    t = Threads.@spawn _mapreduce_threaded!(
-        f, op, initop, blocks, costs, arrays1, nnthreads, spacing, taskindex
-    )
-    arrays2 = map(arrays) do a
-        return unsafe_stridedview(
-            a, setindex(size(a), di - ndi, i), strides(a), offset(a) + ndi * stride(a, i)
-        )
+    if nt == 1 || prod(dims) <= MINTHREADLENGTH || iszero(work[i])
+        return _blockloops!(f, op, initop, arrays, dims, plan.blocks, plan.steps, indices, true, (), plan.steps)
     end
-    _mapreduce_threaded!(
-        f, op, initop, blocks, costs, arrays2, nthreads - nnthreads, spacing,
-        taskindex + nnthreads
+    half = dims[i] >> 1
+    left = nt >> 1
+    t = Threads.@spawn _mapreduce_threaded!(
+        f, op, initop, plan, costs, arrays, setindex(dims, half, i), indices, left, spacing
     )
+    next = indices .+ half .* plan.steps[i]
+    next = setindex(next, first(next) + left * spacing, 1)
+    _mapreduce_threaded!(f, op, initop, plan, costs, arrays, setindex(dims, dims[i] - half, i), next, nt - left, spacing)
     wait(t)
     return nothing
-end
-
-@inline function _shiftoutput(arrays, spacing, taskindex)
-    iszero(spacing) && return arrays
-    out = arrays[1]
-    shifted = unsafe_stridedview(out, size(out), strides(out), offset(out) + spacing * (taskindex - 1))
-    return (shifted, Base.tail(arrays)...)
-end
-
-# Kernel: `A1 = f(A2, ...)` or `A1 = op(A1, f(A2, ...))`, with nested loops built by inlined
-# recursion over the dimensions. `I`: parent index per array; `S`: strides per dimension.
-# Only the unblocked kernel is inlined.
-@inline function _mapreduce_kernel!(
-        f::F, op::OP, initop::IOP, ::Nothing, arrays::Tuple{StridedView, Vararg{StridedView}}
-    ) where {F, OP, IOP}
-    dims = size(arrays[1])
-    S = _stridesperdim(arrays)
-    I = map(a -> offset(a) + 1, arrays)
-    initop === nothing || _initloops!(initop, arrays[1], dims, map(first, S), I[1])
-    _kernelloops!(f, op, arrays, dims, S, I)
-    return nothing
-end
-function _mapreduce_kernel!(
-        f::F, op::OP, initop::IOP, blocks::Dims, arrays::Tuple{StridedView, Vararg{StridedView}}
-    ) where {F, OP, IOP}
-    dims = size(arrays[1])
-    S = _stridesperdim(arrays)
-    I = map(a -> offset(a) + 1, arrays)
-    _blockloops!(f, op, initop, arrays, dims, blocks, S, I, true, (), S)
-    return nothing
-end
-
-@inline function _stridesperdim(
-        arrays::Tuple{StridedView{<:Any, N}, Vararg{StridedView{<:Any, N}}}
-    ) where {N}
-    allstrides = map(strides, arrays)
-    return ntuple(d -> map(s -> @inbounds(s[d]), allstrides), Val(N))
 end
 
 # `init`: whether the entries of `A1` in this block are visited for the first time
@@ -469,12 +309,12 @@ end
 
 @inline _stepoffsets(I, s) = map(+, I, s)
 @inline _stepoffsets(I, ::Val{1}) = map(i -> i + 1, I)
-@inline _apply_f(f::F, arrays, I) where {F} = f(map((a, i) -> @inbounds(a[ParentIndex(i)]), arrays, I)...)
+@inline _apply_f(f::F, arrays, I) where {F} = f(map((a, i) -> @inbounds(a[_parentindex(a, i)]), arrays, I)...)
 
 @inline function _innermap!(f::F, arrays, n::Int, s, I) where {F}
     A1, As = arrays[1], tail(arrays)
     @simd for _ in Base.OneTo(n)
-        @inbounds A1[ParentIndex(I[1])] = _apply_f(f, As, tail(I))
+        @inbounds A1[_parentindex(A1, I[1])] = _apply_f(f, As, tail(I))
         I = _stepoffsets(I, s)
     end
     return nothing
@@ -484,7 +324,7 @@ end
 @inline function _innermap!(f::F, arrays, n::Int, s::Val{1}, I) where {F}
     A1, As = arrays[1], tail(arrays)
     @simd ivdep for _ in Base.OneTo(n)
-        @inbounds A1[ParentIndex(I[1])] = _apply_f(f, As, tail(I))
+        @inbounds A1[_parentindex(A1, I[1])] = _apply_f(f, As, tail(I))
         I = _stepoffsets(I, s)
     end
     return nothing
@@ -494,7 +334,7 @@ end
     A1, As = arrays[1], tail(arrays)
     i1, Is, ss = I[1], tail(I), tail(s)
     if iszero(s[1]) # accumulate in a register
-        a = @inbounds A1[ParentIndex(i1)]
+        a = @inbounds A1[_parentindex(A1, i1)]
         if all(isone, ss)
             @simd for _ in Base.OneTo(n)
                 a = op(a, _apply_f(f, As, Is))
@@ -506,7 +346,7 @@ end
                 Is = _stepoffsets(Is, ss)
             end
         end
-        @inbounds A1[ParentIndex(i1)] = a
+        @inbounds A1[_parentindex(A1, i1)] = a
     else
         _innerupdate!(f, op, arrays, n, s, I)
     end
@@ -517,7 +357,8 @@ end
 @inline function _innerupdate!(f::F, op::OP, arrays, n::Int, s, I) where {F, OP}
     A1, As = arrays[1], tail(arrays)
     @simd for _ in Base.OneTo(n)
-        @inbounds A1[ParentIndex(I[1])] = op(A1[ParentIndex(I[1])], _apply_f(f, As, tail(I)))
+        i = _parentindex(A1, I[1])
+        @inbounds A1[i] = op(A1[i], _apply_f(f, As, tail(I)))
         I = _stepoffsets(I, s)
     end
     return nothing
@@ -525,7 +366,8 @@ end
 @inline function _innerupdate!(f::F, op::OP, arrays, n::Int, s::Val{1}, I) where {F, OP}
     A1, As = arrays[1], tail(arrays)
     @simd ivdep for _ in Base.OneTo(n)
-        @inbounds A1[ParentIndex(I[1])] = op(A1[ParentIndex(I[1])], _apply_f(f, As, tail(I)))
+        i = _parentindex(A1, I[1])
+        @inbounds A1[i] = op(A1[i], _apply_f(f, As, tail(I)))
         I = _stepoffsets(I, s)
     end
     return nothing
@@ -539,25 +381,11 @@ end
 end
 @inline function _innerinit!(initop::IOP, A1, n::Int, s::Int, i::Int) where {IOP}
     @simd for _ in Base.OneTo(n)
-        @inbounds A1[ParentIndex(i)] = initop(A1[ParentIndex(i)])
+        index = _parentindex(A1, i)
+        @inbounds A1[index] = initop(A1[index])
         i += s
     end
     return nothing
-end
-
-function indexorder(strides::NTuple{N, Int}) where {N}
-    # Rank absolute nonzero strides. Ties share a rank; zero strides get rank 1.
-    return ntuple(Val(N)) do i
-        si = abs(strides[i])
-        iszero(si) && return 1
-        k = 1
-        for s in strides
-            if !iszero(s) && abs(s) < si
-                k += 1
-            end
-        end
-        return k
-    end
 end
 
 function _length(dims::Tuple, strides::Tuple)
@@ -577,90 +405,4 @@ function _lastargmax(t::Tuple)
         end
     end
     return i
-end
-
-const BLOCKMEMORYSIZE = 1 << 15 # L1 cache size in bytes
-function _computeblocks(
-        dims::Tuple{}, costs::Tuple{},
-        bytestrides::Tuple{Vararg{Tuple{}}},
-        strideorders::Tuple{Vararg{Tuple{}}},
-        blocksize::Int = BLOCKMEMORYSIZE
-    )
-    return ()
-end
-
-function _computeblocks(
-        dims::NTuple{N, Int}, costs::NTuple{N, Int},
-        bytestrides::Tuple{Vararg{NTuple{N, Int}}},
-        strideorders::Tuple{Vararg{NTuple{N, Int}}},
-        blocksize::Int = BLOCKMEMORYSIZE,
-        memoryregion::Int = totalmemoryregion(dims, bytestrides)
-    ) where {N}
-    if memoryregion <= blocksize
-        return dims
-    end
-    minstrideorder = minimum(minimum.(strideorders))
-    if all(isequal(minstrideorder), first.(strideorders))
-        d1 = dims[1]
-        dr = _computeblocks(
-            tail(dims), tail(costs),
-            map(tail, bytestrides), map(tail, strideorders), blocksize
-        )
-        return (d1, dr...)
-    end
-
-    if minimum(minimum.(bytestrides)) > blocksize
-        return ntuple(n -> 1, Val(N))
-    end
-
-    # reduce dims to find appropriate blocks
-    blocks = dims
-    while totalmemoryregion(blocks, bytestrides) >= 2 * blocksize
-        i = _lastargmax((blocks .- 1) .* costs)
-        blocks = TupleTools.setindex(blocks, (blocks[i] + 1) >> 1, i)
-    end
-    while totalmemoryregion(blocks, bytestrides) > blocksize
-        i = _lastargmax((blocks .- 1) .* costs)
-        blocks = TupleTools.setindex(blocks, blocks[i] - 1, i)
-    end
-    return blocks
-end
-
-# Blocking only helps if an outer loop revisits cache lines: through a stride smaller than the
-# span of the inner loops, or through a zero stride if the reused data exceeds `blocksize`.
-function _needsblocking(dims::Dims{N}, bytestrides::Tuple{Vararg{Dims{N}}}, blocksize::Int) where {N}
-    for s in bytestrides
-        span = 0
-        for p in 2:N
-            span = max(span, (dims[p - 1] - 1) * s[p - 1])
-            (dims[p] > 1 && span > 0) || continue
-            if iszero(s[p])
-                innerdims = ntuple(i -> ifelse(i < p, dims[i], 1), Val(N))
-                totalmemoryregion(innerdims, (s,)) > blocksize && return true
-            elseif s[p] <= span
-                return true
-            end
-        end
-    end
-    return false
-end
-
-const _cachelinelength = 64
-function totalmemoryregion(dims, bytestrides)
-    memoryregion = 0
-    for i in 1:length(bytestrides)
-        strides = bytestrides[i]
-        numcontigeouscachelines = 0
-        numcachelineblocks = 1
-        for (d, s) in zip(dims, strides)
-            if s < _cachelinelength
-                numcontigeouscachelines += (d - 1) * s
-            else
-                numcachelineblocks *= d
-            end
-        end
-        numcontigeouscachelines = div(numcontigeouscachelines, _cachelinelength) + 1
-        memoryregion += _cachelinelength * numcontigeouscachelines * numcachelineblocks
-    end
-    return memoryregion
 end
