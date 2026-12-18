@@ -114,11 +114,9 @@ function Strided._mapreduce_order!(
     ) where {TO, N}
     # a single element (any number of dimensions, all of size 1) needs no kernel launch
     length(arrays[1]) == 1 && return _mapreduce_scalar!(f, op, initop, arrays)
-    arrays = Strided.order_and_fuse_dims(arrays)
-
     out = arrays[1]
-    dims = size(out)
-    out_strides = strides(out)
+    dims, layout = Strided.order_and_fuse_dims(size(out), map(strides, arrays))
+    out_strides = first(layout)
 
     # Number of output elements = product of non-reduction dims
     dims_out = ntuple(Val(N)) do d
@@ -132,7 +130,7 @@ function Strided._mapreduce_order!(
     kernel! = _mapreduce_gpu_kernel!(backend)
     ops = map(_get_op, arrays)
     kernel!(
-        f, op, initop, dims_red, map(strides, arrays), map(Strided.offset, arrays), ops,
+        f, op, initop, dims_red, layout, map(Strided.offset, arrays), ops,
         map(parent, arrays); ndrange = dims_out
     )
     return nothing
