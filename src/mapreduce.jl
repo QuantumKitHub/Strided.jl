@@ -147,15 +147,9 @@ end
 
 # A plain parent uses linear indices. A lazy view interprets the same index
 # through its element operation, including any reinterpretation on load/store.
-@inline _operand(a::StridedView) = a.op === identity && eltype(a) === eltype(parent(a)) ? parent(a) : a
-@inline _parentindex(::DenseArray, i) = i
-@inline _parentindex(::StridedView, i) = ParentIndex(i)
-
-@inline function _execute!(f::F, op::O, initop::I, plan, arrays, offsets, len) where {F, O, I}
-    len == 1 && return _mapreduce_scalar!(f, op, initop, arrays, offsets)
-    len > MAXNAIVELENGTH && return _execute_blocked!(f, op, initop, plan, arrays, offsets)
-    return _execute_small!(f, op, initop, plan, arrays, offsets)
-end
+_operand(a::StridedView) = a.op === identity && eltype(a) === eltype(parent(a)) ? parent(a) : a
+_parentindex(::DenseArray, i) = i
+_parentindex(::StridedView, i) = ParentIndex(i)
 
 @inline function _execute_small!(f::F, op::O, initop::I, plan, arrays, offsets) where {F, O, I}
     indices = map(i -> i + 1, offsets)

@@ -25,7 +25,7 @@ struct MapPlan{N, A} <: AbstractMapPlan{N, A}
     blocks::Dims{N}
     shifts::NTuple{A, Int}
 
-    @inline function MapPlan{N, A}(
+    function MapPlan{N, A}(
             dims::Dims{N}, layout::NTuple{A, Dims{N}}, blocks = dims, shifts = ntuple(_ -> 0, Val(A))
         ) where {N, A}
         return new{N, A}(dims, _stridesperdim(layout, Val(N)), blocks, shifts)
@@ -39,7 +39,8 @@ function MapPlan(
     len = _check_layout(dims, layout)
     all(>=(0), elsizes) || throw(ArgumentError("negative element size"))
     len <= 1 && return MapPlan{N, A}(dims, layout)
-    return _mapplan(dims, layout, len, elsizes)
+    len <= MAXNAIVELENGTH && return _small_plan(dims, layout)
+    return _blocked_plan(dims, layout, elsizes)
 end
 
 function _check_layout(dims::Dims, layout::Tuple)
@@ -94,12 +95,6 @@ function _gpu_plan(dims::Dims{N}, layout::Tuple) where {N}
     return GPUMapPlan(ifelse.(reduced, 1, sizes), ifelse.(reduced, sizes, 1), strides)
 end
 
-# Both the cached and immediate paths reach here with a checked, nontrivial shape.
-@inline function _mapplan(dims::Dims{N}, layout::NTuple{A, Dims{N}}, len, elsizes) where {N, A}
-    len <= MAXNAIVELENGTH && return _small_plan(dims, layout)
-    return _blocked_plan(dims, layout, elsizes)
-end
-
 @inline function _small_plan(dims::Dims{N}, layout::NTuple{A, Dims{N}}) where {N, A}
     fdims, fused = _fusedims(dims, layout)
     any(s -> _smallestfirst(fdims, s), fused) && return MapPlan{N, A}(fdims, fused)
@@ -138,7 +133,13 @@ end
     len = prod(plan.dims)
     iszero(len) && return first(parents)
     @boundscheck _check_map_bounds(plan, plan.dims, parents, offsets)
-    _execute!(f, op, nothing, plan, parents, offsets, len)
+    if len == 1
+        _mapreduce_scalar!(f, op, nothing, parents, offsets)
+    elseif len <= MAXNAIVELENGTH
+        _execute_small!(f, op, nothing, plan, parents, offsets)
+    else
+        _execute_blocked!(f, op, nothing, plan, parents, offsets)
+    end
     return first(parents)
 end
 
@@ -147,7 +148,7 @@ _shift(::GPUMapPlan, j) = 0
 _step(plan::MapPlan, d, j) = plan.steps[d][j]
 _step(plan::GPUMapPlan, d, j) = plan.layout[j][d]
 
-@inline function _check_map_bounds(plan::AbstractMapPlan{N, A}, dims, parents, offsets) where {N, A}
+function _check_map_bounds(plan::AbstractMapPlan{N, A}, dims, parents, offsets) where {N, A}
     for j in 1:A
         lo = hi = Base.checked_add(offsets[j], _shift(plan, j))
         for d in 1:N
