@@ -569,7 +569,8 @@ end
         o = outview(StridedView(out))
         expected = 3 .* Array(o) .+ sum(A; dims = 2)
         arrays = Strided.promoteshape((8, 6), o, StridedView(A))
-        Strided._mapreduce_kernel!(identity, +, x -> 3x, (2, 2), arrays)
+        plan = Strided.MapPlan{2, 2}((8, 6), map(strides, arrays), (2, 2))
+        Strided._execute_blocked!(identity, +, x -> 3x, plan, arrays, map(Strided.offset, arrays))
         @test Array(o) == expected
     end
 end

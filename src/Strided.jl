@@ -17,6 +17,10 @@ using StridedViews: _isperm, _throw_invalidperm
 # re-export?
 export StridedView, @strided, sreshape, sview, isstrided
 
+@static if VERSION >= v"1.11"
+    eval(Expr(:public, :MapPlan, :GPUMapPlan))
+end
+
 const _NTHREADS = Ref(1)
 get_num_threads() = _NTHREADS[]
 
@@ -69,6 +73,7 @@ end
 
 include("linalg.jl")
 include("mapreduce.jl")
+include("mapplan.jl")
 include("broadcast.jl")
 include("macros.jl")
 include("convert.jl")
