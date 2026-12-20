@@ -1,8 +1,11 @@
+abstract type AbstractMapPlan{N, A} end
+
 """
     Strided.MapPlan(dst, src, others...)
     Strided.MapPlan(dims, (dst_strides, src_strides, ...); elsizes)
 
-Plan a CPU map over equal-sized views. Use a permuted source to fuse
+Plan a map over equal-sized views. GPU-backed views select a [`GPUMapPlan`](@ref).
+The layout-only constructor selects the CPU. Use a permuted source to fuse
 permutation and mapping. The plan stores the loop order, strides, offset
 adjustments and blocking, independently of the buffers. For layout-only
 construction, `elsizes` gives bytes per element for each operand (default
@@ -16,7 +19,7 @@ For an update, `plan(f, op, parents, offsets)` combines the old destination
 and mapped value with `op`. The destination layout must have distinct entries.
 Use `@inbounds` only when all planned accesses fit their respective buffers.
 """
-struct MapPlan{N, A}
+struct MapPlan{N, A} <: AbstractMapPlan{N, A}
     dims::Dims{N}
     steps::NTuple{N, NTuple{A, Int}}
     blocks::Dims{N}
@@ -33,20 +36,62 @@ function MapPlan(
         dims::Dims{N}, layout::NTuple{A, Dims{N}};
         elsizes::NTuple{A, Int} = ntuple(_ -> sizeof(Int), Val(A))
     ) where {N, A}
-    A > 0 || throw(ArgumentError("a destination is required"))
-    all(>=(0), dims) || throw(ArgumentError("negative map dimension"))
+    len = _check_layout(dims, layout)
     all(>=(0), elsizes) || throw(ArgumentError("negative element size"))
-    len = foldl(Base.checked_mul, dims; init = 1)
     len <= 1 && return MapPlan{N, A}(dims, layout)
     return _mapplan(dims, layout, len, elsizes)
+end
+
+function _check_layout(dims::Dims, layout::Tuple)
+    !isempty(layout) || throw(ArgumentError("a destination is required"))
+    all(>=(0), dims) || throw(ArgumentError("negative map dimension"))
+    return foldl(Base.checked_mul, dims; init = 1)
 end
 
 _elsize(a) = Base.elsize(Vector{eltype(a)})
 
 function MapPlan(dst::StridedView, src::StridedView, others::StridedView...)
     arrays = (dst, src, others...)
-    all(a -> size(a) == size(dst), arrays) || throw(DimensionMismatch("unequal map sizes"))
+    _check_mapsizes(arrays)
     return MapPlan(size(dst), map(strides, arrays); elsizes = map(_elsize, arrays))
+end
+
+function _check_mapsizes(arrays)
+    all(a -> size(a) == size(first(arrays)), arrays) || throw(DimensionMismatch("unequal map sizes"))
+    return nothing
+end
+
+"""
+    Strided.GPUMapPlan(dims, (dst_strides, src_strides, ...))
+
+Plan a GPU map from element strides. Alternatively, call [`MapPlan`](@ref) with
+GPU-backed views. The plan caches the ordered and fused strides and launch
+dimensions. It can be called with new GPU parents and zero-based offsets using
+the same syntax as a CPU plan. All parents must reside on the same device.
+The function and optional update operation must be GPU-compatible.
+"""
+struct GPUMapPlan{N, A} <: AbstractMapPlan{N, A}
+    dims_out::Dims{N}
+    dims_red::Dims{N}
+    layout::NTuple{A, Dims{N}}
+end
+
+function GPUMapPlan(dims::Dims{N}, layout::NTuple{A, Dims{N}}) where {N, A}
+    len = _check_layout(dims, layout)
+    len == 0 && return GPUMapPlan(dims, one.(dims), layout)
+    if len > 1 && any(d -> dims[d] > 1 && iszero(first(layout)[d]), 1:N)
+        throw(ArgumentError("a map requires distinct destination entries"))
+    end
+    return _gpu_plan(dims, layout)
+end
+
+# Internal reductions encode reduced axes with zero destination strides.
+function _gpu_plan(dims::Dims{N}, layout::Tuple) where {N}
+    # KernelAbstractions needs at least one launch dimension.
+    N == 0 && return GPUMapPlan((1,), (1,), map(_ -> (0,), layout))
+    sizes, strides = order_and_fuse_dims(dims, layout)
+    reduced = iszero.(first(strides))
+    return GPUMapPlan(ifelse.(reduced, 1, sizes), ifelse.(reduced, sizes, 1), strides)
 end
 
 # Both the cached and immediate paths reach here with a checked, nontrivial shape.
@@ -84,7 +129,7 @@ function _blocked_plan(dims::Dims{N}, strides::NTuple{A, Dims{N}}, elsizes) wher
     return MapPlan{N, A}(dims, layout, blocks, shifts)
 end
 
-@propagate_inbounds (plan::MapPlan)(f::F, parents::Tuple, offsets::Tuple) where {F} =
+@propagate_inbounds (plan::AbstractMapPlan)(f::F, parents::Tuple, offsets::Tuple) where {F} =
     plan(f, nothing, parents, offsets)
 
 @inline function (plan::MapPlan{N, A})(
@@ -92,17 +137,27 @@ end
     ) where {N, A, F, OP}
     len = prod(plan.dims)
     iszero(len) && return first(parents)
-    @boundscheck for j in 1:A
-        lo = hi = Base.checked_add(offsets[j], plan.shifts[j])
+    @boundscheck _check_map_bounds(plan, plan.dims, parents, offsets)
+    _execute!(f, op, nothing, plan, parents, offsets, len)
+    return first(parents)
+end
+
+_shift(plan::MapPlan, j) = plan.shifts[j]
+_shift(::GPUMapPlan, j) = 0
+_step(plan::MapPlan, d, j) = plan.steps[d][j]
+_step(plan::GPUMapPlan, d, j) = plan.layout[j][d]
+
+@inline function _check_map_bounds(plan::AbstractMapPlan{N, A}, dims, parents, offsets) where {N, A}
+    for j in 1:A
+        lo = hi = Base.checked_add(offsets[j], _shift(plan, j))
         for d in 1:N
-            delta = Base.checked_mul(plan.dims[d] - 1, plan.steps[d][j])
+            delta = Base.checked_mul(dims[d] - 1, _step(plan, d, j))
             lo = Base.checked_add(lo, min(0, delta))
             hi = Base.checked_add(hi, max(0, delta))
         end
         0 <= lo <= hi < length(parents[j]) || throw(BoundsError(parents[j], (lo + 1):(hi + 1)))
     end
-    _execute!(f, op, nothing, plan, parents, offsets, len)
-    return first(parents)
+    return nothing
 end
 
 # Fuse dimensions if possible: merge a dimension into the preceding one when the two are contiguous in *every* array.

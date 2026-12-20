@@ -105,6 +105,21 @@ function Strided._mapreduce(
     return Array(out)[1]
 end
 
+function Strided.MapPlan(dst::GPUStridedView, src::GPUStridedView, others::GPUStridedView...)
+    arrays = (dst, src, others...)
+    Strided._check_mapsizes(arrays)
+    return Strided.GPUMapPlan(size(dst), map(strides, arrays))
+end
+
+@inline function (plan::Strided.GPUMapPlan{N, A})(
+        f::F, op::O, parents::NTuple{A, AnyGPUArray}, offsets::NTuple{A, Int}
+    ) where {N, A, F, O}
+    any(iszero, plan.dims_out) && return first(parents)
+    @boundscheck Strided._check_map_bounds(plan, plan.dims_out .* plan.dims_red, parents, offsets)
+    _launch!(plan, f, op, nothing, parents, offsets, ntuple(_ -> identity, Val(A)))
+    return first(parents)
+end
+
 # GPU views are ordered and fused like CPU views, so that neighbouring work items access
 # neighbouring entries, but are not blocked: every output element gets its own work item,
 # which loops over the reduction dimensions.
@@ -114,25 +129,15 @@ function Strided._mapreduce_order!(
     ) where {TO, N}
     # a single element (any number of dimensions, all of size 1) needs no kernel launch
     length(arrays[1]) == 1 && return _mapreduce_scalar!(f, op, initop, arrays)
-    out = arrays[1]
-    dims, layout = Strided.order_and_fuse_dims(size(out), map(strides, arrays))
-    out_strides = first(layout)
+    plan = Strided._gpu_plan(size(first(arrays)), map(strides, arrays))
+    return _launch!(plan, f, op, initop, map(parent, arrays), map(Strided.offset, arrays), map(_get_op, arrays))
+end
 
-    # Number of output elements = product of non-reduction dims
-    dims_out = ntuple(Val(N)) do d
-        @inbounds iszero(out_strides[d]) ? 1 : dims[d]
-    end
-    dims_red = ntuple(Val(N)) do d
-        @inbounds iszero(out_strides[d]) ? dims[d] : 1
-    end
-
-    backend = KernelAbstractions.get_backend(parent(out))
+@inline function _launch!(plan, f::F, op::O, initop::I, parents, offsets, ops) where {F, O, I}
+    any(iszero, plan.dims_out) && return nothing
+    backend = KernelAbstractions.get_backend(first(parents))
     kernel! = _mapreduce_gpu_kernel!(backend)
-    ops = map(_get_op, arrays)
-    kernel!(
-        f, op, initop, dims_red, layout, map(Strided.offset, arrays), ops,
-        map(parent, arrays); ndrange = dims_out
-    )
+    kernel!(f, op, initop, plan.dims_red, plan.layout, offsets, ops, parents; ndrange = plan.dims_out)
     return nothing
 end
 

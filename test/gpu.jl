@@ -18,6 +18,39 @@ CUDACore.functional() && cuBLAS.functional() && push!(ATs, CuArray)
 AMDGPU.functional() && push!(ATs, ROCArray)
 Metal.functional() && push!(ATs, MtlArray)
 
+@testset "GPU map plans ($AT)" for AT in ATs
+    dst = StridedView(AT(zeros(Float32, 2, 3)))
+    src = StridedView(AT(zeros(Float32, 3, 2)))
+    plan = Strided.MapPlan(dst, permutedims(src, (2, 1)))
+    @test isbitstype(typeof(plan))
+    @test plan isa Strided.GPUMapPlan
+    @test plan === Strided.GPUMapPlan((2, 3), ((1, 2), (3, 1)))
+    @test_throws DimensionMismatch Strided.MapPlan(dst, src)
+    @test_throws ArgumentError Strided.GPUMapPlan((2,), ((0,), (1,)))
+    for k in (0, 2)
+        x = Float32.(1:10) .+ k
+        a, b = AT(x), AT(fill(2.0f0, 10))
+        expected = fill(2.0f0, 10)
+        expected[(k + 1):(k + 6)] .= vec(transpose(reshape(x[(2k + 1):(2k + 6)], 3, 2)))
+        @test plan(identity, (b, a), (k, 2k)) === b
+        @test Array(b) == expected
+        plan(-, +, (b, a), (k, 2k))
+        expected[(k + 1):(k + 6)] .= 0
+        @test Array(b) == expected
+        @test_throws BoundsError plan(identity, (b, a), (k, 5))
+    end
+    a, b = AT(Float32[1, 2, 3]), AT(zeros(Float32, 3))
+    Strided.GPUMapPlan((0,), ((0,), (0,)))(identity, (b, a), (0, 0))
+    @test Array(b) == zeros(Float32, 3)
+    Strided.GPUMapPlan((), ((), ()))(identity, (b, a), (0, 1))
+    @test Array(b) == [2, 0, 0]
+    Strided.GPUMapPlan((3,), ((1,), (-1,)))(identity, (b, a), (0, 2))
+    @test Array(b) == [3, 2, 1]
+    add = Strided.GPUMapPlan((3,), ((1,), (1,), (0,)))
+    @inbounds add(+, (b, a, a), (0, 0, 1))
+    @test Array(b) == [3, 4, 5]
+end
+
 @testset "isblasmatrix ($AT)" for AT in ATs
     for T in (Float32, ComplexF32)
         A1 = StridedView(AT(randn(T, 20, 20)))

@@ -36,8 +36,8 @@ increasing strides) and provides multithreaded and cache friendly implementation
 mapping, reducing, broadcasting such arrays, as well as taking views, reshaping and
 permuting dimensions. Most of these are simply accessible by annotating a block of standard
 Julia code involving broadcasting and other array operations with the macro `@strided`.
-Currently, Strided.jl only supports arrays in the main memory and does not provide
-implementations for arrays on GPUs or other hardware accelerators.
+Loading GPUArrays.jl also enables GPU kernels for maps, broadcasts and reductions on
+GPU-backed views.
 
 # What's new
 
@@ -49,9 +49,7 @@ associated `@unsafe_strided` macro has been deprecated.
 The main structured type `StridedView` for representing a strided view over a contiguous
 array (`DenseArray`) is now defined in a separate package
 [StridedViews.jl](https://github.com/Jutho/StridedViews.jl). This definition is device
-agnostic and can thus also be used in combination with dense GPU arrays. However, at the
-moment, the methods implemented in Strided.jl are restricted to strided views over `Array`
-data.
+agnostic and can thus also be used in combination with dense GPU arrays.
 
 # Examples
 
@@ -182,6 +180,47 @@ results, unless it accesses the same elements at the same indices, as in `x .= 2
 Inputs and outputs that share a parent array but no elements, such as the even and odd
 elements of a vector, are fine.
 
+## Reusing a map plan
+
+When many blocks have the same shape and strides, use `Strided.MapPlan` to plan the
+traversal once. The plan keeps the layout. You supply the buffers and starting offsets
+on each call.
+
+```julia
+using Strided
+
+# Transpose a 3×2 source into a 2×3 destination.
+dst = StridedView(zeros(2, 3))
+src = permutedims(StridedView(zeros(3, 2)), (2, 1))
+plan = Strided.MapPlan(dst, src)
+
+x = collect(1.0:12.0)
+y = zeros(12)
+plan(identity, (y, x), (0, 0))
+plan(identity, (y, x), (6, 6))
+@assert y == [1, 4, 2, 5, 3, 6, 7, 10, 8, 11, 9, 12]
+
+# Reuse the same layout on different buffers, adding to the destination.
+z = ones(6)
+plan(identity, +, (z, x), (0, 6))
+@assert z == [8, 11, 9, 12, 10, 13]
+```
+
+Both tuples list the destination first. Offsets count **elements**, starting at zero,
+relative to the beginning of each parent. The three-argument call overwrites each
+destination entry with `f(inputs...)`. With an update operation `op`, the new value
+is `op(old_value, f(inputs...))`. Plans capture strides, including permutations.
+Apply element operations such as conjugation explicitly in `f`. Each destination
+entry must be distinct, and the overlap rules above still apply.
+
+GPU-backed views select `Strided.GPUMapPlan` automatically. Use GPU parents on the
+same device and GPU-compatible functions. The plan caches the launch dimensions
+and fused strides. Each call launches a kernel for the supplied buffers.
+
+If you already know the dimensions and element strides, you can skip creating views.
+The example's CPU plan is equivalent to `Strided.MapPlan((2, 3), ((1, 2), (3, 1)))`.
+Use `Strided.GPUMapPlan((2, 3), ((1, 2), (3, 1)))` for the same layout on a GPU.
+
 ## The `@strided` macro annotation
 Rather than manually wrapping every array in a `StridedView`, there is the macro annotation
 `@strided some_expression`, which will wrap all `DenseArray`s appearing in `some_expression`
@@ -257,7 +296,3 @@ case. Note that `Base.ReinterpretArray` is currently not supported.
 
 Note again that, unlike `StridedArray`s, `StridedView`s behave lazily (i.e. still produce a
 view on the same parent array) under `permutedims` and regular indexing with ranges.
-
-# Planned features / wish list
-
-*   Support for `GPUArray`s with dedicated GPU kernels?
