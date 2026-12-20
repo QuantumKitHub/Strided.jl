@@ -12,6 +12,12 @@
         @test transpose!(A2, A1) == transpose!(B2, B1)
         @test permutedims!(A2, A1, (2, 1)) == permutedims!(B2, B1, (2, 1))
     end
+
+    # Regression test for https://github.com/QuantumKitHub/Strided.jl/issues/115: a deep loop
+    # nest used to hang LLVM on Julia 1.10 (the failure mode is a hang, not a wrong result)
+    A = randn(ntuple(_ -> 2, 13)...)
+    p = (2, 1, 4, 3, 6, 5, 8, 7, 10, 9, 12, 11, 13)
+    @test (@strided permutedims!(similar(A), A, p)) == permutedims(A, p)
 end
 
 @testset "map, scale!, axpy! and axpby! with StridedView" begin
