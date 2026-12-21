@@ -20,6 +20,16 @@
     @test (@strided permutedims!(similar(A), A, p)) == permutedims(A, p)
 end
 
+map_allocations(dst, src, α) = @allocated map!(x -> α * x, dst, src)
+@testset "map! on a six-dimensional StridedView does not allocate" begin
+    dims = ntuple(_ -> 2, 6)
+    src = permutedims(StridedView(randn(ComplexF64, dims)), (1, 4, 2, 5, 3, 6))
+    dst = StridedView(zeros(ComplexF64, dims))
+    map_allocations(dst, src, 0.75) # compile
+    @test map_allocations(dst, src, 0.75) == 0
+    @test collect(dst) ≈ 0.75 .* collect(src)
+end
+
 @testset "map, scale!, axpy! and axpby! with StridedView" begin
     @testset for T in (Float32, Float64, ComplexF32, ComplexF64)
         @testset for N in 2:6

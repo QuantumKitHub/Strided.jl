@@ -437,20 +437,19 @@ end
 # Only the innermost MAX_INLINED_LOOPS loops are inlined into a single function. Inlining the
 # whole nest makes compile time explode for high-order arrays (it hangs in LLVM on Julia 1.10).
 const MAX_INLINED_LOOPS = 6
-@inline function _loops!(inner!::G, dims::Tuple, S::Tuple, I) where {G}
-    return _loops!(inner!, dims, S, I, Val(length(dims) > MAX_INLINED_LOOPS))
-end
-@inline _loops!(inner!::G, dims::Tuple, S::Tuple, I, ::Val{false}) where {G} =
-    _loopsouter!(inner!, dims, S, I)
-@noinline _loops!(inner!::G, dims::Tuple, S::Tuple, I, ::Val{true}) where {G} =
-    _loopsouter!(inner!, dims, S, I)
 # The loops test at the end, so that a dimension of size 1 costs only a comparison. Fusing
 # dimensions leaves such dimensions anywhere in the loop nest. All sizes are at least 1.
-@inline function _loopsouter!(inner!::G, dims::Tuple, S::Tuple, I) where {G}
+@inline function _loops!(inner!::G, dims::Tuple, S::Tuple, I) where {G}
     s = last(S)
     n = last(dims)
+    innerdims, innerstrides = Base.front(dims), Base.front(S)
+    # Recurse directly so Julia 1.10 can infer each smaller tuple.
     while true
-        _loops!(inner!, Base.front(dims), Base.front(S), I)
+        if length(dims) > MAX_INLINED_LOOPS
+            @noinline _loops!(inner!, innerdims, innerstrides, I)
+        else
+            _loops!(inner!, innerdims, innerstrides, I)
+        end
         n -= 1
         n == 0 && break
         I = map(+, I, s)
